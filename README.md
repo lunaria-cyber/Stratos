@@ -1,0 +1,62 @@
+# Stratos
+
+A game launcher for Windows, built like the control room of a containment facility.
+
+![The Stratos library, with sample games](docs/library.png)
+
+Blast doors stand between you and each game. Installing one lights the door lamps from the floor up, and the doors open when it is ready to play.
+
+## Get it
+
+1. Download **Stratos.exe** from the [newest release](https://github.com/lunaria-cyber/Stratos/releases/latest).
+2. Open it. Windows may say it does not recognise the app. Choose **More info**, then **Run anyway**.
+3. In Settings, choose **Add to Start menu and desktop** to give it a permanent home.
+
+Stratos keeps itself and your games up to date. Both can be turned off in Settings.
+
+## What it does
+
+- Installs, updates, repairs and removes games
+- Continues a download that was interrupted
+- Checks every download before it is used, and keeps the old version if an update fails
+- Tracks how long you have played
+- Works offline with the games you have
+- Signs in with Discord and gives you a security pass. Stratos only asks for your name and picture, and keeps them on your PC
+
+Moving backgrounds and screen effects can be turned off with **Reduce motion** in Settings.
+
+## Publish a game
+
+Turn on **Show publishing tools** in Settings, then:
+
+1. Choose **Create a token on GitHub**. On the page that opens, pick *Only select repositories* and choose this one, and set *Contents* to *Read and write*. Paste the token into Stratos.
+2. Open **Publish** and choose your game's folder:
+   - a **Godot 4** project, which Stratos exports for you, or
+   - a finished **Windows build** from Unity, Unreal or anything else.
+3. Fill in the name, version and cover, and publish.
+
+Stratos uploads the game as a release in this repository and adds it to [`catalog/catalog.json`](catalog/catalog.json). Everyone's launcher picks it up within about five minutes. To publish an update, do the same with a higher version number.
+
+For Godot projects you need the editor version the project was made with, and its export templates (*Editor > Manage Export Templates*).
+
+An update replaces everything in the game's folder. Keep save files in `user://` in Godot, or `Application.persistentDataPath` in Unity, so they survive.
+
+## Release a new version of Stratos
+
+1. Raise `version` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and push.
+2. On GitHub, open **Actions > Release > Run workflow**.
+
+It builds the launcher and publishes it. Running copies update themselves.
+
+## Build it yourself
+
+With [Rust](https://rustup.rs) installed:
+
+```
+cargo run
+cargo test
+```
+
+## Fonts
+
+[Big Shoulders](assets/fonts/BigShoulders-LICENSE.txt) and [Barlow](assets/fonts/Barlow-LICENSE.txt), both under the SIL Open Font License.

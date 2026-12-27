@@ -1,0 +1,1075 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use eframe::egui::{self, ColorImage, Key, Rect, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
+
+use crate::catalog::{self, Catalog, Game};
+use crate::config::{self, Installed, Library, Paths, Settings};
+use crate::net::{Cancelled, Phase, Progress};
+use crate::publish::{self, Draft, Source};
+use crate::ui::chamber::{Chamber, Room};
+use crate::ui::notices::{Level, Notices};
+use crate::ui::theme::*;
+use crate::ui::{self, Tone};
+use crate::update::{self, Manifest};
+use crate::{desktop, discord, install, net};
+
+const RECHECK: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum View {
+    Library,
+    Publish,
+    Settings,
+}
+
+#[derive(Clone)]
+pub enum GameState {
+    Missing,
+    Queued,
+    Working(Arc<Progress>),
+    Ready { update: bool },
+    Running,
+}
+
+pub enum UpdateState {
+    Unknown,
+    Checking,
+    Current,
+    Available(Manifest),
+    Fetching(Manifest, Arc<Progress>),
+    Ready(Manifest),
+}
+
+pub enum TokenState {
+    None,
+    Checking,
+    Good(String),
+    Bad(String),
+}
+
+pub enum SignIn {
+    Idle,
+    Waiting(Arc<AtomicBool>),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Pick {
+    Library,
+    Godot,
+    Source,
+    Cover,
+}
+
+enum Event {
+    Catalog(Result<(Catalog, Vec<String>)>),
+    Installed(String, Result<Installed>),
+    Removed(String, Result<()>),
+    Exited(String, u64),
+    Update(Result<Option<Manifest>>),
+    Updated(Manifest, Result<()>),
+    Cover(String, Option<ColorImage>),
+    Log(String),
+    Published(Result<Game>),
+    Unpublished(String, Result<()>),
+    Token(String, bool, Result<String>),
+    Picked(Pick, PathBuf),
+    Godot(Vec<PathBuf>),
+    InstalledToPc(Result<PathBuf>),
+    SignedIn(Result<discord::Profile>),
+}
+
+struct Speed {
+    at: Instant,
+    done: u64,
+    rate: f64,
+}
+
+pub struct App {
+    pub paths: Paths,
+    pub settings: Settings,
+    pub library: Library,
+    pub catalog: Catalog,
+    pub catalog_loading: bool,
+    pub catalog_problem: Option<String>,
+    pub view: View,
+    pub selected: Option<String>,
+    pub scroll_to_selected: bool,
+    pub confirm_remove: Option<String>,
+    pub notices: Notices,
+    pub update: UpdateState,
+    pub file_open: bool,
+    pub pass_open: bool,
+    pub sign_in: SignIn,
+    chamber: Chamber,
+    started: Instant,
+    selected_at: Instant,
+    view_at: Instant,
+    booting: bool,
+    /// Set while the launch effect plays, before the window steps aside.
+    lift_off: Option<Instant>,
+
+    pub draft: Draft,
+    pub source: Option<Result<Source, String>>,
+    pub publishing: Option<Arc<Progress>>,
+    pub publish_error: Option<String>,
+    pub confirm_unpublish: bool,
+    pub token: TokenState,
+    pub token_input: String,
+    pub godot_searching: bool,
+    godot_found: Option<PathBuf>,
+    godot_looked: bool,
+    token_looked: bool,
+
+    queue: VecDeque<String>,
+    active: Option<(String, Arc<Progress>)>,
+    running: HashMap<String, Instant>,
+    covers: HashMap<String, Option<TextureHandle>>,
+    speed: Speed,
+    last_check: Instant,
+    asked_by_hand: bool,
+    close_warned: bool,
+    program: Option<PathBuf>,
+    ctx: egui::Context,
+    send: Sender<Event>,
+    events: Receiver<Event>,
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context, paths: Paths, program: Option<PathBuf>) -> Self {
+        apply(ctx);
+        let settings: Settings = config::load(&paths.settings());
+        let library: Library = config::load(&paths.state());
+        install::tidy(&settings.library(&paths));
+        let catalog = catalog::cached(&paths);
+        let (send, events) = channel();
+        let mut app = Self {
+            settings,
+            library,
+            catalog,
+            catalog_loading: false,
+            catalog_problem: None,
+            view: View::Library,
+            selected: None,
+            scroll_to_selected: false,
+            confirm_remove: None,
+            notices: Notices::default(),
+            update: UpdateState::Unknown,
+            file_open: false,
+            pass_open: false,
+            sign_in: SignIn::Idle,
+            chamber: Chamber::default(),
+            started: Instant::now(),
+            selected_at: Instant::now(),
+            view_at: Instant::now(),
+            booting: true,
+            lift_off: None,
+            draft: Draft::default(),
+            source: None,
+            publishing: None,
+            publish_error: None,
+            confirm_unpublish: false,
+            token: TokenState::None,
+            token_input: String::new(),
+            godot_searching: false,
+            godot_found: None,
+            godot_looked: false,
+            token_looked: false,
+            queue: VecDeque::new(),
+            active: None,
+            running: HashMap::new(),
+            covers: HashMap::new(),
+            speed: Speed { at: Instant::now(), done: 0, rate: 0.0 },
+            last_check: Instant::now(),
+            asked_by_hand: false,
+            close_warned: false,
+            program,
+            ctx: ctx.clone(),
+            paths,
+            send,
+            events,
+        };
+        app.say(Level::Info, format!("Stratos {} started", update::CURRENT));
+        app.select_first();
+        app.booting = !app.settings.reduce_motion;
+        let (room, open) = app.wanted_room();
+        app.chamber.arrive(room, open);
+        app.refresh(false);
+        if app.settings.developer {
+            app.start_developer();
+        }
+        app
+    }
+
+    /// Runs something slow on its own thread and reports back.
+    fn spawn(&self, work: impl FnOnce(&Sender<Event>) -> Event + Send + 'static) {
+        let send = self.send.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let event = work(&send);
+            let _ = send.send(event);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn say(&mut self, level: Level, text: impl Into<String>) {
+        self.notices.push(level, &text.into());
+    }
+
+    fn fail(&mut self, what: &str, error: &anyhow::Error) {
+        if error.is::<Cancelled>() {
+            self.say(Level::Info, format!("{what}: cancelled"));
+        } else {
+            self.say(Level::Bad, format!("{what}: {error:#}"));
+        }
+    }
+
+    // ------------------------------------------------------------ games
+
+    /// Everything to show in the list: what is on offer, then anything still
+    /// installed that is no longer offered.
+    pub fn shelf(&self) -> Vec<Game> {
+        let mut games = self.catalog.games.clone();
+        for (id, installed) in &self.library.installed {
+            if !self.is_listed(id) {
+                games.push(Game {
+                    id: id.clone(),
+                    name: installed.name.clone(),
+                    version: installed.version.clone(),
+                    exe: installed.exe.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        games
+    }
+
+    pub fn is_listed(&self, id: &str) -> bool {
+        self.catalog.games.iter().any(|g| g.id == id)
+    }
+
+    pub fn current(&self) -> Option<Game> {
+        let id = self.selected.as_ref()?;
+        self.shelf().into_iter().find(|g| &g.id == id)
+    }
+
+    pub fn select(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.selected_at = Instant::now();
+        }
+        self.scroll_to_selected = true;
+        self.selected = Some(id.to_owned());
+        self.confirm_remove = None;
+    }
+
+    fn select_first(&mut self) {
+        let shelf = self.shelf();
+        if self.selected.as_ref().is_none_or(|id| !shelf.iter().any(|g| &g.id == id)) {
+            self.selected = shelf.first().map(|g| g.id.clone());
+            self.selected_at = Instant::now();
+            self.file_open = false;
+        }
+    }
+
+    pub fn state_of(&self, id: &str) -> GameState {
+        if self.running.contains_key(id) {
+            return GameState::Running;
+        }
+        if let Some((active, progress)) = &self.active
+            && active == id
+        {
+            return GameState::Working(progress.clone());
+        }
+        if self.queue.iter().any(|q| q == id) {
+            return GameState::Queued;
+        }
+        match self.library.installed.get(id) {
+            None => GameState::Missing,
+            Some(installed) => GameState::Ready {
+                update: self.catalog.games.iter().any(|g| g.id == id && g.version != installed.version),
+            },
+        }
+    }
+
+    pub fn install(&mut self, id: &str) {
+        let Some(game) = self.catalog.games.iter().find(|g| g.id == id) else {
+            return self.say(Level::Bad, format!("{id} is no longer offered for download"));
+        };
+        let name = game.name.clone();
+        match self.state_of(id) {
+            GameState::Running => self.say(Level::Bad, format!("close {name} before changing it")),
+            GameState::Queued | GameState::Working(_) => self.say(Level::Info, format!("{name} is already on its way")),
+            _ => {
+                self.queue.push_back(id.to_owned());
+                self.pump();
+            }
+        }
+    }
+
+    /// Starts the next waiting download, one at a time.
+    fn pump(&mut self) {
+        while self.active.is_none() {
+            let Some(id) = self.queue.pop_front() else { return };
+            let Some(game) = self.catalog.games.iter().find(|g| g.id == id).cloned() else { continue };
+            self.say(
+                Level::Info,
+                format!("installing {} {}, {}", game.name, game.version, ui::size(game.download_size())),
+            );
+            let progress = Arc::new(Progress::default());
+            self.speed = Speed { at: Instant::now(), done: 0, rate: 0.0 };
+            self.active = Some((id.clone(), progress.clone()));
+            // Updates and repairs stay where the game already is.
+            let library = self
+                .library
+                .installed
+                .get(&id)
+                .and_then(|i| i.dir.parent().map(PathBuf::from))
+                .unwrap_or_else(|| self.settings.library(&self.paths));
+            let paths = self.paths.clone();
+            self.spawn(move |_| Event::Installed(id, install::install(&game, &library, &paths, &progress)));
+        }
+    }
+
+    pub fn cancel(&mut self, id: &str) {
+        self.queue.retain(|q| q != id);
+        if let Some((active, progress)) = &self.active
+            && active == id
+        {
+            progress.cancel();
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.confirm_remove = None;
+        let Some(installed) = self.library.installed.get(id).cloned() else {
+            return self.say(Level::Bad, format!("{id} is not installed"));
+        };
+        if !matches!(self.state_of(id), GameState::Ready { .. }) {
+            return self.say(Level::Bad, format!("{} is busy. Close it or cancel its download first", installed.name));
+        }
+        let id = id.to_owned();
+        self.spawn(move |_| {
+            let result = install::uninstall(&id, &installed);
+            Event::Removed(id, result)
+        });
+    }
+
+    pub fn play(&mut self, id: &str) {
+        let Some(installed) = self.library.installed.get(id).cloned() else {
+            return self.say(Level::Bad, format!("{id} is not installed"));
+        };
+        match self.state_of(id) {
+            GameState::Running => return self.say(Level::Info, format!("{} is already running", installed.name)),
+            GameState::Working(_) => return self.say(Level::Info, format!("{} is still installing", installed.name)),
+            _ => {}
+        }
+        match install::launch(&installed) {
+            Ok(mut child) => {
+                self.queue.retain(|q| q != id);
+                self.say(Level::Info, format!("started {}", installed.name));
+                self.running.insert(id.to_owned(), Instant::now());
+                self.library.played.entry(id.to_owned()).or_default().last_played = config::now();
+                self.save_library();
+                let minimize = self.settings.minimize_while_playing;
+                self.file_open = false;
+                self.lift_off = Some(Instant::now());
+                let id = id.to_owned();
+                let started = Instant::now();
+                self.spawn(move |_| {
+                    let _ = child.wait();
+                    if minimize {
+                        desktop::focus_running();
+                    }
+                    Event::Exited(id, started.elapsed().as_secs())
+                });
+            }
+            Err(error) => self.fail(&installed.name, &error),
+        }
+    }
+
+    pub fn open_folder(&mut self, id: &str) {
+        match self.library.installed.get(id) {
+            Some(installed) => {
+                if let Err(error) = open::that_detached(&installed.dir) {
+                    self.say(Level::Bad, format!("could not open the folder: {error}"));
+                }
+            }
+            None => self.say(Level::Bad, format!("{id} is not installed")),
+        }
+    }
+
+    /// Updates come in quietly when that setting is on.
+    fn queue_updates(&mut self) {
+        if !self.settings.auto_update_games && !self.asked_by_hand {
+            return;
+        }
+        let ids: Vec<String> = self
+            .catalog
+            .games
+            .iter()
+            .filter(|g| matches!(self.state_of(&g.id), GameState::Ready { update: true }))
+            .map(|g| g.id.clone())
+            .collect();
+        for id in ids {
+            self.install(&id);
+        }
+    }
+
+    pub fn speed_text(&self, progress: &Progress) -> String {
+        let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
+        let mut text = format!("{} of {}", ui::size(done), ui::size(total));
+        if self.speed.rate > 1000.0 {
+            let left = (total.saturating_sub(done) as f64 / self.speed.rate).ceil() as u64;
+            let left = if left >= 60 { format!("{} min", left.div_ceil(60)) } else { format!("{left} s") };
+            text += &format!(" at {}/s, about {left} left", ui::size(self.speed.rate as u64));
+        }
+        text
+    }
+
+    fn measure_speed(&mut self) {
+        let Some((_, progress)) = &self.active else { return };
+        let elapsed = self.speed.at.elapsed().as_secs_f64();
+        if elapsed < 0.5 {
+            return;
+        }
+        let done = progress.done.load(Relaxed);
+        let now = done.saturating_sub(self.speed.done) as f64 / elapsed;
+        self.speed.rate = if self.speed.rate == 0.0 { now } else { self.speed.rate * 0.7 + now * 0.3 };
+        self.speed.at = Instant::now();
+        self.speed.done = done;
+    }
+
+    // ------------------------------------------------------------ updates
+
+    pub fn refresh(&mut self, by_hand: bool) {
+        self.last_check = Instant::now();
+        self.asked_by_hand |= by_hand;
+        if by_hand {
+            self.say(Level::Info, "checking for updates");
+        }
+        if !self.catalog_loading {
+            self.catalog_loading = true;
+            let paths = self.paths.clone();
+            self.spawn(move |_| Event::Catalog(catalog::fetch(&paths)));
+        }
+        if matches!(self.update, UpdateState::Unknown | UpdateState::Current | UpdateState::Available(_)) {
+            self.update = UpdateState::Checking;
+            self.spawn(|_| Event::Update(update::check()));
+        }
+    }
+
+    pub fn fetch_update(&mut self) {
+        let UpdateState::Available(manifest) = std::mem::replace(&mut self.update, UpdateState::Unknown) else {
+            return;
+        };
+        let progress = Arc::new(Progress::default());
+        self.update = UpdateState::Fetching(manifest.clone(), progress.clone());
+        let paths = self.paths.clone();
+        self.spawn(move |_| {
+            let result = update::apply(&manifest, &paths, &progress);
+            Event::Updated(manifest, result)
+        });
+    }
+
+    pub fn restart(&mut self, ctx: &egui::Context) {
+        let Some(program) = &self.program else { return };
+        match std::process::Command::new(program).arg("--restarted").spawn() {
+            Ok(_) => {
+                self.close_warned = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => self.say(Level::Bad, format!("could not restart: {error}. Close Stratos and open it again")),
+        }
+    }
+
+    pub fn install_to_pc(&mut self) {
+        self.spawn(|_| Event::InstalledToPc(desktop::install_to_pc()));
+    }
+
+    // ------------------------------------------------------------ publishing
+
+    pub fn open_publish(&mut self) {
+        if !self.settings.developer {
+            self.settings.developer = true;
+            self.save_settings();
+        }
+        self.start_developer();
+        self.go(View::Publish);
+    }
+
+    pub fn start_developer(&mut self) {
+        if matches!(self.token, TokenState::None) && !self.token_looked {
+            self.token_looked = true;
+            if let Some(token) = desktop::load_token() {
+                self.verify_token(token, false);
+            }
+        }
+        if !self.godot_looked && self.godot().is_none() {
+            self.godot_looked = true;
+            self.godot_searching = true;
+            self.spawn(|_| Event::Godot(publish::find_godot()));
+        }
+    }
+
+    pub fn godot(&self) -> Option<PathBuf> {
+        self.settings.godot_path.clone().filter(|p| p.is_file()).or_else(|| self.godot_found.clone())
+    }
+
+    fn verify_token(&mut self, token: String, save: bool) {
+        self.token = TokenState::Checking;
+        self.spawn(move |_| {
+            let result = publish::check_token(&token);
+            Event::Token(token, save, result)
+        });
+    }
+
+    pub fn save_token(&mut self) {
+        let token = std::mem::take(&mut self.token_input).trim().to_owned();
+        self.verify_token(token, true);
+    }
+
+    pub fn forget_token(&mut self) {
+        match desktop::forget_token() {
+            Ok(()) => self.token = TokenState::None,
+            Err(error) => self.fail("token", &error),
+        }
+    }
+
+    pub fn edit_draft(&mut self, draft: Draft) {
+        self.publish_error = None;
+        self.confirm_unpublish = false;
+        self.draft = draft;
+        // Each version gets its own notes.
+        self.draft.notes.clear();
+        self.source = None;
+        if !self.draft.source.as_os_str().is_empty() {
+            self.read_source();
+        }
+    }
+
+    fn read_source(&mut self) {
+        let source = publish::inspect(&self.draft.source).map_err(|e| ui::sentence(&format!("{e:#}")));
+        if let Ok(source) = &source {
+            publish::prefill(&mut self.draft, source);
+        }
+        self.source = Some(source);
+    }
+
+    pub fn publish(&mut self) {
+        let Some(token) = desktop::load_token() else {
+            self.token = TokenState::None;
+            return;
+        };
+        let progress = Arc::new(Progress::default());
+        self.publish_error = None;
+        self.publishing = Some(progress.clone());
+        self.say(Level::Info, format!("publishing {} {}", self.draft.name, self.draft.version));
+        let (draft, paths, godot) = (self.draft.clone(), self.paths.clone(), self.godot());
+        self.spawn(move |send| {
+            let log = |text: String| {
+                let _ = send.send(Event::Log(text));
+            };
+            Event::Published(publish::publish(&draft, &token, godot.as_deref(), &paths, &progress, &log))
+        });
+    }
+
+    pub fn unpublish(&mut self) {
+        self.confirm_unpublish = false;
+        let Some(token) = desktop::load_token() else { return };
+        let id = self.draft.id.clone();
+        self.spawn(move |_| {
+            let result = publish::unpublish(&id, &token);
+            Event::Unpublished(id, result)
+        });
+    }
+
+    pub fn pick(&mut self, what: Pick) {
+        let send = self.send.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new();
+            let chosen = match what {
+                Pick::Library => dialog.set_title("Where should games be installed?").pick_folder(),
+                Pick::Source => dialog.set_title("Choose the game's folder").pick_folder(),
+                Pick::Godot => dialog.set_title("Choose the Godot 4 editor").add_filter("Godot", &["exe"]).pick_file(),
+                Pick::Cover => dialog
+                    .set_title("Choose a cover image")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file(),
+            };
+            if let Some(path) = chosen {
+                let _ = send.send(Event::Picked(what, path));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ discord
+
+    pub fn start_sign_in(&mut self) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.sign_in = SignIn::Waiting(stop.clone());
+        let avatar = self.paths.avatar();
+        self.spawn(move |_| Event::SignedIn(discord::sign_in(&avatar, &stop)));
+    }
+
+    pub fn stop_sign_in(&mut self) {
+        if let SignIn::Waiting(stop) = &self.sign_in {
+            stop.store(true, Relaxed);
+        }
+    }
+
+    pub fn sign_out(&mut self) {
+        self.settings.discord = None;
+        let _ = std::fs::remove_file(self.paths.avatar());
+        self.save_settings();
+        self.say(Level::Info, "signed out of Discord");
+    }
+
+    // ------------------------------------------------------------ covers
+
+    pub fn cover(&mut self, key: &str) -> Option<TextureHandle> {
+        if let Some(cover) = self.covers.get(key) {
+            return cover.clone();
+        }
+        self.covers.insert(key.to_owned(), None);
+        let key = key.to_owned();
+        let cache = self.paths.cache();
+        self.spawn(move |_| {
+            let bytes = match key.strip_prefix("file:") {
+                Some(path) => std::fs::read(path).ok(),
+                None => cached_cover(&key, &cache),
+            };
+            let image = bytes.and_then(|bytes| {
+                let image = image::load_from_memory(&bytes).ok()?.thumbnail(1600, 1600).to_rgba8();
+                let size = [image.width() as usize, image.height() as usize];
+                Some(ColorImage::from_rgba_unmultiplied(size, image.as_raw()))
+            });
+            Event::Cover(key, image)
+        });
+        None
+    }
+
+    // ------------------------------------------------------------ saving
+
+    pub fn save_settings(&mut self) {
+        if let Err(error) = config::save(&self.paths.settings(), &self.settings) {
+            self.fail("settings", &error);
+        }
+    }
+
+    fn save_library(&mut self) {
+        if let Err(error) = config::save(&self.paths.state(), &self.library) {
+            self.fail("library", &error);
+        }
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Catalog(Ok((catalog, problems))) => {
+                self.catalog_loading = false;
+                self.catalog_problem = None;
+                for game in &catalog.games {
+                    if !self.catalog.games.is_empty() && !self.is_listed(&game.id) {
+                        self.say(Level::Good, format!("new game: {}", game.name));
+                    }
+                }
+                self.catalog = catalog;
+                let count = self.catalog.games.len();
+                self.say(Level::Info, format!("{count} {} on Stratos", if count == 1 { "game" } else { "games" }));
+                for problem in problems {
+                    self.say(Level::Bad, format!("skipped an entry: {problem}"));
+                }
+                self.select_first();
+                self.queue_updates();
+                self.asked_by_hand = false;
+            }
+            Event::Catalog(Err(error)) => {
+                self.catalog_loading = false;
+                self.asked_by_hand = false;
+                self.catalog_problem = Some(format!("{error:#}"));
+                self.fail("game list", &error);
+            }
+            Event::Installed(id, result) => {
+                self.active = None;
+                match result {
+                    Ok(installed) => {
+                        self.say(Level::Good, format!("{} {} is ready to play", installed.name, installed.version));
+                        self.library.installed.insert(id, installed);
+                        self.save_library();
+                    }
+                    Err(error) => {
+                        let name = self.catalog.games.iter().find(|g| g.id == id).map_or(id, |g| g.name.clone());
+                        self.fail(&name, &error);
+                    }
+                }
+                self.pump();
+            }
+            Event::Removed(id, Ok(())) => {
+                if let Some(installed) = self.library.installed.remove(&id) {
+                    self.say(Level::Info, format!("removed {}", installed.name));
+                }
+                self.save_library();
+                self.select_first();
+            }
+            Event::Removed(id, Err(error)) => self.fail(&id, &error),
+            Event::Exited(id, seconds) => {
+                self.running.remove(&id);
+                let name = self.library.installed.get(&id).map_or(id.clone(), |i| i.name.clone());
+                self.library.played.entry(id).or_default().seconds += seconds;
+                self.save_library();
+                self.say(Level::Info, format!("{name} closed after {}", ui::playtime(seconds)));
+                if self.settings.minimize_while_playing && self.running.is_empty() {
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
+                self.queue_updates();
+            }
+            Event::Update(Ok(None)) => self.update = UpdateState::Current,
+            Event::Update(Ok(Some(manifest))) => {
+                self.say(Level::Good, format!("Stratos {} is available", manifest.version));
+                self.update = UpdateState::Available(manifest);
+                if self.settings.auto_update_launcher {
+                    self.fetch_update();
+                }
+            }
+            Event::Update(Err(error)) => {
+                self.update = UpdateState::Unknown;
+                self.fail("Stratos update", &error);
+            }
+            Event::Updated(manifest, Ok(())) => {
+                self.say(Level::Good, format!("Stratos {} is ready. Restart to use it", manifest.version));
+                self.update = UpdateState::Ready(manifest);
+            }
+            Event::Updated(manifest, Err(error)) => {
+                self.fail("Stratos update", &error);
+                self.update = UpdateState::Available(manifest);
+            }
+            Event::Cover(key, image) => {
+                let texture = image.map(|i| self.ctx.load_texture(&key, i, TextureOptions::LINEAR));
+                self.covers.insert(key, texture);
+            }
+            Event::Log(text) => self.say(Level::Info, text),
+            Event::Published(result) => {
+                self.publishing = None;
+                match result {
+                    Ok(game) => {
+                        self.say(
+                            Level::Good,
+                            format!("{} {} is live. Players see it within about five minutes", game.name, game.version),
+                        );
+                        let mut saved = self.draft.clone();
+                        saved.notes.clear();
+                        self.settings.drafts.retain(|d| d.id != saved.id);
+                        self.settings.drafts.insert(0, saved);
+                        self.save_settings();
+                        self.selected = Some(game.id.clone());
+                        match self.catalog.games.iter_mut().find(|g| g.id == game.id) {
+                            Some(slot) => *slot = game,
+                            None => self.catalog.games.push(game),
+                        }
+                        self.go(View::Library);
+                    }
+                    Err(error) => {
+                        if !error.is::<Cancelled>() {
+                            self.publish_error = Some(ui::sentence(&format!("{error:#}")));
+                        }
+                        self.fail("publishing", &error);
+                    }
+                }
+            }
+            Event::Unpublished(id, Ok(())) => {
+                self.say(
+                    Level::Good,
+                    format!("{id} is off Stratos. The change reaches players within about five minutes"),
+                );
+                self.catalog.games.retain(|g| g.id != id);
+                self.select_first();
+            }
+            Event::Unpublished(id, Err(error)) => self.fail(&id, &error),
+            Event::Token(token, save, Ok(user)) => {
+                if save && let Err(error) = desktop::store_token(&token) {
+                    self.token = TokenState::Bad(format!("{error:#}"));
+                    return;
+                }
+                self.token = TokenState::Good(user);
+            }
+            Event::Token(_, _, Err(error)) => {
+                self.token = TokenState::Bad(ui::sentence(&format!("{error:#}")));
+            }
+            Event::Picked(Pick::Library, path) => {
+                self.settings.library_dir = Some(path.join("Stratos Games"));
+                self.save_settings();
+            }
+            Event::Picked(Pick::Godot, path) => {
+                self.settings.godot_path = Some(path);
+                self.save_settings();
+            }
+            Event::Picked(Pick::Cover, path) => self.draft.cover = Some(path),
+            Event::Picked(Pick::Source, path) => {
+                self.draft.exe.clear();
+                self.draft.source = path;
+                self.read_source();
+            }
+            Event::Godot(found) => {
+                self.godot_searching = false;
+                self.godot_found = found.into_iter().next();
+            }
+            Event::InstalledToPc(Ok(path)) => {
+                self.say(Level::Good, format!("Stratos is installed in {}", path.display()));
+            }
+            Event::InstalledToPc(Err(error)) => self.fail("shortcuts", &error),
+            Event::SignedIn(Ok(profile)) => {
+                self.sign_in = SignIn::Idle;
+                // The picture is a new file under an old name.
+                self.covers.remove(&format!("file:{}", self.paths.avatar().display()));
+                self.say(Level::Good, format!("signed in as {}", profile.name));
+                self.settings.discord = Some(profile);
+                self.save_settings();
+                self.pass_open = true;
+                desktop::focus_running();
+            }
+            Event::SignedIn(Err(error)) => {
+                self.sign_in = if error.is::<Cancelled>() {
+                    SignIn::Idle
+                } else {
+                    SignIn::Failed(ui::sentence(&format!("{error:#}")))
+                };
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    pub fn go(&mut self, view: View) {
+        if self.view != view {
+            self.view = view;
+            self.view_at = Instant::now();
+            self.selected_at = Instant::now();
+            self.file_open = false;
+        }
+    }
+
+    pub fn uptime(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    pub fn since_view(&self) -> f32 {
+        self.view_at.elapsed().as_secs_f32()
+    }
+
+    /// Seconds since this title came up. Never early in the power-on sequence.
+    pub fn since_selected(&self) -> f32 {
+        if self.settings.reduce_motion || self.booting {
+            return 9.0;
+        }
+        self.selected_at.elapsed().as_secs_f32()
+    }
+
+    fn wanted_room(&self) -> (Room, f32) {
+        if self.view != View::Library {
+            return (Room::Office, 1.0);
+        }
+        let Some(id) = &self.selected else { return (Room::Empty, 1.0) };
+        let open = match self.state_of(id) {
+            GameState::Working(p) => match p.phase() {
+                Phase::Unpacking => 0.42,
+                _ => p.fraction() * 0.42,
+            },
+            GameState::Ready { .. } | GameState::Running => 1.0,
+            _ => 0.0,
+        };
+        (Room::Game(id.clone()), open)
+    }
+
+    fn scene(&mut self, ui: &Ui, rect: Rect) {
+        let (room, open) = self.wanted_room();
+        let still = self.settings.reduce_motion;
+        let alarm = self.lift_off.is_some()
+            || self.publishing.is_some()
+            || matches!(&room, Room::Game(id) if matches!(self.state_of(id), GameState::Working(_)));
+        let dt = ui.input(|i| i.stable_dt).min(0.05);
+        let mouse = ui.input(|i| i.pointer.hover_pos()).map_or(egui::Vec2::ZERO, |p| {
+            ((p - rect.center()) / (rect.size() * 0.5)).clamp(vec2(-1.0, -1.0), vec2(1.0, 1.0))
+        });
+        self.chamber.zoom = match self.lift_off {
+            Some(at) if !still => (at.elapsed().as_secs_f32() / 0.9).min(1.0).powi(2),
+            _ => 0.0,
+        };
+        self.chamber.step(&room, open, alarm, still, dt, mouse);
+        let shown = match &self.chamber.shown {
+            Room::Game(id) => Some(id.clone()),
+            _ => None,
+        };
+        let cover = shown
+            .as_ref()
+            .and_then(|id| self.catalog.games.iter().find(|g| &g.id == id))
+            .and_then(|g| g.cover.clone())
+            .and_then(|url| self.cover(&url));
+        let progress = shown.and_then(|id| match self.state_of(&id) {
+            GameState::Working(p) => Some(if p.phase() == Phase::Unpacking { 1.0 } else { p.fraction() }),
+            _ => None,
+        });
+        self.chamber.paint(ui.painter(), rect, cover.as_ref(), progress);
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        if self.pass_open || self.view != View::Library || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let step = ctx.input(|i| i32::from(i.key_pressed(Key::ArrowRight)) - i32::from(i.key_pressed(Key::ArrowLeft)));
+        if step != 0 {
+            let shelf = self.shelf();
+            let at = shelf.iter().position(|g| Some(&g.id) == self.selected.as_ref()).unwrap_or(0) as i32;
+            if let Some(game) = shelf.get((at + step).clamp(0, (shelf.len() as i32 - 1).max(0)) as usize) {
+                self.select(&game.id);
+            }
+        }
+        if ctx.input(|i| i.key_pressed(Key::Enter))
+            && let Some(id) = self.selected.clone()
+            && matches!(self.state_of(&id), GameState::Ready { .. })
+        {
+            self.play(&id);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            let (mark, _) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::hover());
+            ui::chamber::mark(ui.painter(), mark, 1.0);
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("STRATOS").font(sign(36.0)).color(BONE));
+            ui.add_space(26.0);
+            let mut options = vec![(View::Library, "Library")];
+            if self.settings.developer {
+                options.push((View::Publish, "Publish"));
+            }
+            options.push((View::Settings, "Settings"));
+            if let Some(view) = ui::tabs(ui, "nav", &options, Some(self.view), 20.0) {
+                if view == View::Publish {
+                    self.open_publish();
+                } else {
+                    self.go(view);
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui::pass::chip(self, ui);
+                let words = match &self.update {
+                    UpdateState::Ready(_) => {
+                        if ui::button(ui, "Restart to update", Tone::Danger).clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.restart(&ctx);
+                        }
+                        return;
+                    }
+                    UpdateState::Available(_) => {
+                        if ui::button(ui, "Update Stratos", Tone::Danger).clicked() {
+                            self.fetch_update();
+                        }
+                        return;
+                    }
+                    UpdateState::Fetching(_, p) => format!("Updating Stratos {:.0}%", p.fraction() * 100.0),
+                    _ if self.catalog_problem.is_some() && !self.catalog.games.is_empty() => "Offline".to_owned(),
+                    _ => return,
+                };
+                ui.label(egui::RichText::new(words).font(label(17.0)).color(RED_INK));
+            });
+        });
+    }
+}
+
+fn cached_cover(url: &str, cache: &std::path::Path) -> Option<Vec<u8>> {
+    use sha2::Digest;
+    let file = cache.join(format!("{}.img", &net::hex(&sha2::Sha256::digest(url.as_bytes()))[..24]));
+    if let Ok(bytes) = std::fs::read(&file) {
+        return Some(bytes);
+    }
+    let bytes = net::get_small(url, 16 << 20).ok()??;
+    let _ = std::fs::write(file, &bytes);
+    Some(bytes)
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Ok(event) = self.events.try_recv() {
+            self.handle(event);
+        }
+        if self.last_check.elapsed() > RECHECK {
+            self.refresh(false);
+        }
+        self.measure_speed();
+        if self.lift_off.is_some_and(|at| at.elapsed() > Duration::from_millis(1000)) {
+            self.lift_off = None;
+            if self.settings.minimize_while_playing && !self.running.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+        let busy =
+            self.active.is_some() || self.publishing.is_some() || matches!(self.update, UpdateState::Fetching(..));
+        ctx.request_repaint_after(if busy { Duration::from_millis(100) } else { RECHECK });
+
+        // Closing half way through an upload would leave an unfinished release on GitHub.
+        if ctx.input(|i| i.viewport().close_requested()) && self.publishing.is_some() && !self.close_warned {
+            self.close_warned = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.go(View::Publish);
+            self.say(Level::Bad, "still publishing. Cancel it first, or close again to leave anyway");
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let screen = ctx.content_rect();
+        let still = self.settings.reduce_motion;
+        self.keys(&ctx);
+        self.scene(ui, screen);
+
+        let bar = Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + 68.0));
+        let rest = Rect::from_min_max(pos2(screen.left(), bar.bottom()), screen.max);
+        ui.scope_builder(UiBuilder::new().max_rect(rest), |ui| match self.view {
+            View::Library => ui::library::show(self, ui),
+            View::Publish => ui::publish::show(self, ui),
+            View::Settings => ui::settings::show(self, ui),
+        });
+        // Painted after the page, so a sheet that slides in passes under it.
+        ui.painter().rect_filled(bar, 0.0, glass(0.80));
+        ui.painter().hline(bar.x_range(), bar.bottom(), egui::Stroke::new(1.0, EDGE.gamma_multiply(0.6)));
+        let inner = bar.shrink2(vec2(48.0, 0.0));
+        ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| self.top_bar(ui));
+
+        ui::pass::show(self, ui);
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        self.notices.show(ui, dt, still);
+
+        let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("glass")));
+        if !still {
+            self.chamber.paint_screen(&top, screen);
+        }
+        if self.booting {
+            let skip =
+                ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })));
+            if !ui::boot::paint(&top, screen, self.uptime()) || skip {
+                self.booting = false;
+                self.selected_at = Instant::now();
+            }
+        }
+
+        // Moving pictures only while someone is looking.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if (focused && !still) || self.booting || self.notices.active() || self.lift_off.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(15));
+        }
+    }
+
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        BLACK.to_normalized_gamma_f32()
+    }
+}

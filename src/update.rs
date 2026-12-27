@@ -1,0 +1,91 @@
+//! Keeping the launcher itself up to date.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+use crate::catalog::Part;
+use crate::config::Paths;
+use crate::net::{self, Progress};
+
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+/// `stratos.json`, attached to every launcher release.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Manifest {
+    pub version: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(flatten)]
+    pub file: Part,
+}
+
+/// Looks at the newest launcher release. `None` means this one is current.
+pub fn check() -> Result<Option<Manifest>> {
+    let url = format!("{}/{}/releases/latest/download/stratos.json", net::endpoints().web, net::REPO);
+    let Some(bytes) = net::get_small(&url, 1 << 20)? else {
+        return Ok(None);
+    };
+    let manifest: Manifest = serde_json::from_slice(&bytes).context("the update information could not be read")?;
+    Ok(is_newer(&manifest.version, CURRENT).then_some(manifest))
+}
+
+fn is_newer(offered: &str, current: &str) -> bool {
+    match (Version::parse(offered), Version::parse(current)) {
+        (Ok(offered), Ok(current)) => offered > current,
+        _ => false,
+    }
+}
+
+/// Downloads the new launcher, checks it, and swaps it in for the running one.
+/// The new version takes over the next time Stratos starts.
+pub fn apply(manifest: &Manifest, paths: &Paths, progress: &Progress) -> Result<()> {
+    // Rebuilt from the parsed version, because the text goes into a file name.
+    let version = Version::parse(&manifest.version)?;
+    let file = paths.downloads().join(format!("Stratos-{version}.exe"));
+    net::download(std::slice::from_ref(&manifest.file), &file, progress)?;
+    if cfg!(windows) && !looks_like_program(&file)? {
+        let _ = fs::remove_file(&file);
+        bail!("the update is not a Windows program");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+    }
+    self_replace::self_replace(&file)
+        .context("could not replace the launcher file. Move Stratos out of a protected folder and try again")?;
+    let _ = fs::remove_file(&file);
+    Ok(())
+}
+
+fn looks_like_program(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    fs::File::open(path)?.read_exact(&mut magic)?;
+    Ok(&magic == b"MZ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_newer_versions_count() {
+        assert!(is_newer("1.0.1", "1.0.0"));
+        assert!(is_newer("1.10.0", "1.9.0"));
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        assert!(!is_newer("0.9.0", "1.0.0"));
+        assert!(!is_newer("garbage", "1.0.0"));
+    }
+
+    #[test]
+    fn manifest_shape() {
+        let text = r#"{"version":"1.2.3","notes":"n","url":"https://x/Stratos.exe","size":5,"sha256":"ab"}"#;
+        let manifest: Manifest = serde_json::from_str(text).unwrap();
+        assert_eq!(manifest.file.size, 5);
+    }
+}

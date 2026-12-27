@@ -1,0 +1,67 @@
+# Builds Stratos.exe and publishes it. Every running launcher finds the new
+# version through stratos.json on the newest release.
+#
+# Start it from the Actions tab with "Run workflow", or push a tag such as v1.2.0.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: What's new in this version
+        required: false
+        default: ""
+  push:
+    # Game releases use tags like my-game-v1.0.0, so this pattern leaves them out.
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NOTES: ${{ inputs.notes }}
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+
+      - name: Read the version
+        id: version
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version"
+            exit 1
+          fi
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "::error::Version $version is already released. Raise the version in Cargo.toml first"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      - name: Publish
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir dist
+          cp target/release/stratos.exe dist/Stratos.exe
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$NOTES" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/Stratos.exe" \
+            --arg sha256 "$(sha256sum dist/Stratos.exe | cut -d' ' -f1)" \
+            --argjson size "$(stat -c %s dist/Stratos.exe)" \
+            '{version: $version, notes: $notes, url: $url, sha256: $sha256, size: $size}' > dist/stratos.json
+          gh release create "v$VERSION" dist/Stratos.exe dist/stratos.json \
+            --target "$GITHUB_SHA" --title "Stratos $VERSION" --notes "$NOTES" --latest

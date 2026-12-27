@@ -1,0 +1,28 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["catalog/**", "**.md"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup update stable --no-self-update
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: Copy-Item target/release/stratos.exe Stratos.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Stratos
+          path: Stratos.exe
