@@ -6,6 +6,7 @@ mod config;
 mod desktop;
 mod discord;
 mod install;
+mod music;
 mod net;
 mod publish;
 mod ui;

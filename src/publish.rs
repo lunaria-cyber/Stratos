@@ -18,8 +18,9 @@ use sha2::{Digest, Sha256};
 use ureq::SendBody;
 use zip::write::SimpleFileOptions;
 
-use crate::catalog::{self, CATALOG_PATH, Catalog, Game, Part, valid_id, valid_version};
+use crate::catalog::{self, CATALOG_PATH, Catalog, Game, Part, Song, valid_id, valid_version};
 use crate::config::Paths;
+use crate::music;
 use crate::net::{self, BRANCH, Phase, Progress, REPO, agent, endpoints, friendly};
 
 /// GitHub accepts files up to 2 GiB, so bigger archives are cut below that.
@@ -38,6 +39,8 @@ pub struct Draft {
     pub description: String,
     pub notes: String,
     pub cover: Option<PathBuf>,
+    /// `None` leaves the songs that are already published alone.
+    pub songs: Option<Vec<PathBuf>>,
     /// Which program starts the game. Empty means "work it out".
     pub exe: String,
 }
@@ -490,6 +493,90 @@ fn prepare_cover(from: &Path, to: &Path) -> Result<()> {
 
 // ---------------------------------------------------------------- GitHub
 
+/// A cover or song on its way to a release.
+struct Media {
+    file: PathBuf,
+    /// Holds a piece of the checksum, so a changed file gets a new address.
+    name: String,
+    size: u64,
+    sha256: String,
+    /// Empty for the cover.
+    title: String,
+}
+
+impl Media {
+    fn new(file: PathBuf, kind: &str, title: String) -> Result<Self> {
+        let extension = file.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let whole = slices(&file, u64::MAX)?.pop().with_context(|| format!("{} is empty", file.display()))?;
+        let name = format!("{kind}-{}.{extension}", &whole.sha256[..12]);
+        Ok(Self { file, name, size: whole.size, sha256: whole.sha256, title })
+    }
+}
+
+/// Checks the cover and songs before anything is sent.
+fn gather_media(draft: &Draft, work: &Path) -> Result<Vec<Media>> {
+    let mut media = Vec::new();
+    if let Some(from) = &draft.cover {
+        let to = work.join("cover.jpg");
+        prepare_cover(from, &to)?;
+        media.push(Media::new(to, "cover", String::new())?);
+    }
+    for path in draft.songs.iter().flatten().take(music::MOST) {
+        let title = music::title(path);
+        if !path.is_file() {
+            bail!("the song \"{title}\" is no longer in its folder. Take it off the list or choose it again");
+        }
+        music::examine(path).with_context(|| format!("the song \"{title}\" cannot be used"))?;
+        let song = Media::new(path.clone(), "song", title)?;
+        if !media.iter().any(|m: &Media| m.name == song.name) {
+            media.push(song);
+        }
+    }
+    Ok(media)
+}
+
+/// The cover's address and the songs. `None` leaves what is published alone.
+type Page = (Option<String>, Option<Vec<Song>>);
+
+/// Uploads what the release does not have yet.
+fn send_media(
+    github: &GitHub,
+    release: u64,
+    tag: &str,
+    media: &[Media],
+    draft: &Draft,
+    progress: &Progress,
+) -> Result<Page> {
+    let (_, there) = github.get(&format!("/releases/{release}/assets?per_page=100"))?;
+    let mut cover = None;
+    let mut songs = Vec::new();
+    for item in media {
+        let found = there.as_array().into_iter().flatten().find(|a| a["name"] == item.name.as_str());
+        let done = found.is_some_and(|a| a["size"].as_u64() == Some(item.size) && a["state"] == "uploaded");
+        if done {
+            progress.add(item.size);
+        } else {
+            if found.is_some() {
+                github.drop_partial(release, &item.name)?;
+            }
+            let whole = Slice { start: 0, size: item.size, sha256: String::new() };
+            github.upload(release, &item.name, &item.file, &whole, progress)?;
+        }
+        let url = asset_url(tag, &item.name);
+        if item.title.is_empty() {
+            cover = Some(url);
+        } else {
+            let file = Part { url, size: item.size, sha256: item.sha256.clone() };
+            songs.push(Song { title: item.title.clone(), file });
+        }
+    }
+    Ok((cover, draft.songs.is_some().then_some(songs)))
+}
+
+fn asset_url(tag: &str, name: &str) -> String {
+    format!("{}/{REPO}/releases/download/{tag}/{name}", endpoints().web)
+}
+
 struct GitHub<'a> {
     token: &'a str,
 }
@@ -598,23 +685,26 @@ impl GitHub<'_> {
         Ok(())
     }
 
+    fn catalog(&self) -> Result<(Catalog, Option<String>)> {
+        let (status, file) = self.get(&format!("/contents/{CATALOG_PATH}?ref={BRANCH}"))?;
+        match status {
+            200 => {
+                let encoded: String = file["content"].as_str().unwrap_or_default().split_whitespace().collect();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+                // Strict on purpose: never write back a list that lost entries.
+                let catalog = serde_json::from_slice(&bytes).context("the game list on GitHub could not be read")?;
+                Ok((catalog, file["sha"].as_str().map(str::to_owned)))
+            }
+            404 => Ok((Catalog::default(), None)),
+            code => Err(refusal(code, &file, "read the game list")),
+        }
+    }
+
     /// Reads the list, changes it, and writes it back. If someone else changed
     /// it in between, GitHub refuses the write and the change is made again.
     fn edit_catalog(&self, message: &str, change: &dyn Fn(&mut Catalog)) -> Result<u64> {
         for _ in 0..4 {
-            let (status, file) = self.get(&format!("/contents/{CATALOG_PATH}?ref={BRANCH}"))?;
-            let (mut catalog, sha) = match status {
-                200 => {
-                    let encoded: String = file["content"].as_str().unwrap_or_default().split_whitespace().collect();
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded)?;
-                    // Strict on purpose: never write back a list that lost entries.
-                    let catalog: Catalog =
-                        serde_json::from_slice(&bytes).context("the game list on GitHub could not be read")?;
-                    (catalog, file["sha"].as_str().map(str::to_owned))
-                }
-                404 => (Catalog::default(), None),
-                code => return Err(refusal(code, &file, "read the game list")),
-            };
+            let (mut catalog, sha) = self.catalog()?;
             change(&mut catalog);
             catalog.updated = crate::config::now().max(catalog.updated + 1);
             let mut text = serde_json::to_string_pretty(&catalog)?;
@@ -723,6 +813,8 @@ fn build_and_send(
     progress: &Progress,
     log: Log,
 ) -> Result<(Game, u64)> {
+    // Looked at first, so a bad song does not turn up after a long export.
+    let media = gather_media(draft, work)?;
     let (folder, exe) = match source {
         Source::Godot(project) => {
             let godot = godot.context("Godot was not found. Choose the Godot editor in Settings")?;
@@ -746,16 +838,10 @@ fn build_and_send(
     let installed_size = pack(&folder, &archive, progress)?;
     let pieces = slices(&archive, PART_SIZE)?;
 
-    let cover = match &draft.cover {
-        Some(from) => {
-            let to = work.join("cover.jpg");
-            prepare_cover(from, &to)?;
-            Some(to)
-        }
-        None => None,
-    };
-
-    progress.begin(Phase::Uploading, pieces.iter().map(|p| p.size).sum());
+    progress.begin(
+        Phase::Uploading,
+        pieces.iter().map(|p| p.size).sum::<u64>() + media.iter().map(|m| m.size).sum::<u64>(),
+    );
     log(format!("uploading {}", crate::ui::size(progress.total.load(std::sync::atomic::Ordering::Relaxed))));
     let (status, release) = github.send(
         "POST",
@@ -775,8 +861,7 @@ fn build_and_send(
     }
     let release = release["id"].as_u64().context("GitHub did not return a release")?;
 
-    let sent = (|| -> Result<(Vec<Part>, Option<String>)> {
-        let address = |name: &str| format!("{}/{REPO}/releases/download/{tag}/{name}", endpoints().web);
+    let sent = (|| -> Result<(Vec<Part>, Page)> {
         let mut parts = Vec::new();
         for (index, piece) in pieces.iter().enumerate() {
             let name = if pieces.len() == 1 {
@@ -785,16 +870,9 @@ fn build_and_send(
                 format!("{}-{}.zip.{:03}", draft.id, draft.version, index + 1)
             };
             github.upload(release, &name, &archive, piece, progress)?;
-            parts.push(Part { url: address(&name), size: piece.size, sha256: piece.sha256.clone() });
+            parts.push(Part { url: asset_url(tag, &name), size: piece.size, sha256: piece.sha256.clone() });
         }
-        let cover = match &cover {
-            Some(file) => {
-                let whole = Slice { start: 0, size: file.metadata()?.len(), sha256: String::new() };
-                github.upload(release, "cover.jpg", file, &whole, &Progress::default())?;
-                Some(address("cover.jpg"))
-            }
-            None => None,
-        };
+        let page = send_media(github, release, tag, &media, draft, progress)?;
         progress.check()?;
         let (status, answer) = github.send(
             "PATCH",
@@ -804,9 +882,9 @@ fn build_and_send(
         if status != 200 {
             return Err(refusal(status, &answer, "make the release public"));
         }
-        Ok((parts, cover))
+        Ok((parts, page))
     })();
-    let (parts, cover) = match sent {
+    let (parts, (cover, songs)) = match sent {
         Ok(sent) => sent,
         Err(error) => {
             // Leaves nothing behind, so the same version can be tried again.
@@ -825,6 +903,7 @@ fn build_and_send(
         released: today(),
         notes: draft.notes.trim().to_owned(),
         cover,
+        songs: songs.clone().unwrap_or_default(),
         exe,
         installed_size,
         parts,
@@ -832,21 +911,80 @@ fn build_and_send(
     game.validate()?;
     log("updating the game list".into());
     let updated = github
-        .edit_catalog(&format!("Publish {} {}", game.name, game.version), &|catalog| put(catalog, &game))
+        .edit_catalog(&format!("Publish {} {}", game.name, game.version), &|catalog| {
+            put(catalog, &game, songs.is_some())
+        })
         .context("the files are uploaded, but the game list could not be changed")?;
     Ok((game, updated))
 }
 
-fn put(catalog: &mut Catalog, game: &Game) {
+fn put(catalog: &mut Catalog, game: &Game, new_songs: bool) {
     match catalog.games.iter_mut().find(|g| g.id == game.id) {
         Some(existing) => {
             let mut game = game.clone();
             // An update without a new cover keeps the old one.
             game.cover = game.cover.or_else(|| existing.cover.clone());
+            if !new_songs {
+                game.songs.clone_from(&existing.songs);
+            }
             *existing = game;
         }
         None => catalog.games.push(game.clone()),
     }
+}
+
+/// Changes a live game's page, cover and songs. The game itself stays as it
+/// is, so nobody has to download it again.
+pub fn save_page(draft: &Draft, token: &str, paths: &Paths, progress: &Progress, log: Log) -> Result<(Game, u64)> {
+    check_draft(draft)?;
+    check_token(token)?;
+    let github = GitHub { token };
+    let (catalog, _) = github.catalog()?;
+    let live = catalog.games.iter().find(|g| g.id == draft.id).context("this game is not on Stratos any more")?;
+    let tag = format!("{}-v{}", live.id, live.version);
+
+    let work = paths.work().join(format!("{}-page", draft.id));
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work)?;
+    let result = (|| {
+        let media = gather_media(draft, &work)?;
+        let total: u64 = media.iter().map(|m| m.size).sum();
+        progress.begin(Phase::Uploading, total);
+        let (cover, songs) = if media.is_empty() {
+            (None, draft.songs.is_some().then(Vec::new))
+        } else {
+            let (status, release) = github.get(&format!("/releases/tags/{tag}"))?;
+            if status != 200 {
+                bail!("the release {tag} is missing on GitHub. Publish a new version instead");
+            }
+            let release = release["id"].as_u64().context("GitHub did not return a release")?;
+            log(format!("uploading {}", crate::ui::size(total)));
+            send_media(&github, release, &tag, &media, draft, progress)?
+        };
+        progress.check()?;
+        let page = |game: &mut Game| {
+            draft.name.trim().clone_into(&mut game.name);
+            draft.tagline.trim().clone_into(&mut game.tagline);
+            draft.description.trim().clone_into(&mut game.description);
+            if !draft.notes.trim().is_empty() {
+                draft.notes.trim().clone_into(&mut game.notes);
+            }
+            if cover.is_some() {
+                game.cover.clone_from(&cover);
+            }
+            if let Some(songs) = &songs {
+                game.songs.clone_from(songs);
+            }
+        };
+        let updated = github.edit_catalog(&format!("Update the page for {}", draft.name.trim()), &|catalog| {
+            catalog.games.iter_mut().filter(|g| g.id == draft.id).for_each(page);
+        })?;
+        let mut game = live.clone();
+        page(&mut game);
+        Ok((game, updated))
+    })();
+    let _ = fs::remove_dir_all(&work);
+    result
 }
 
 /// Takes a game off the list. Its releases stay on GitHub.
@@ -966,9 +1104,16 @@ mod tests {
     #[test]
     fn republishing_replaces_and_keeps_the_cover() {
         let mut catalog = Catalog::default();
-        let one = Game { id: "a".into(), version: "1".into(), cover: Some("c".into()), ..Default::default() };
-        put(&mut catalog, &one);
-        put(&mut catalog, &Game { id: "a".into(), version: "2".into(), ..Default::default() });
+        let one = Game {
+            id: "a".into(),
+            version: "1".into(),
+            cover: Some("c".into()),
+            songs: vec![Song::default()],
+            ..Default::default()
+        };
+        put(&mut catalog, &one, true);
+        put(&mut catalog, &Game { id: "a".into(), version: "2".into(), ..Default::default() }, false);
+        assert_eq!(catalog.games[0].songs.len(), 1);
         assert_eq!(catalog.games.len(), 1);
         assert_eq!(catalog.games[0].version, "2");
         assert_eq!(catalog.games[0].cover.as_deref(), Some("c"));

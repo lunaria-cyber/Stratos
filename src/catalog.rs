@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
-use crate::net;
+use crate::{music, net};
 
 pub const CATALOG_PATH: &str = "catalog/catalog.json";
 pub const SCHEMA: u32 = 1;
@@ -48,6 +48,9 @@ pub struct Game {
     pub notes: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// Played behind the game's page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub songs: Vec<Song>,
     /// The program to start, relative to the game's folder.
     pub exe: String,
     /// Size on disk once unpacked.
@@ -58,10 +61,42 @@ pub struct Game {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Song {
+    pub title: String,
+    #[serde(flatten)]
+    pub file: Part,
+}
+
+impl Song {
+    pub fn valid(&self) -> bool {
+        self.file.valid() && self.file.size <= music::LARGEST && self.extension().is_some()
+    }
+
+    pub fn extension(&self) -> Option<&'static str> {
+        let end = self.file.url.rsplit('.').next()?;
+        music::FORMATS.iter().find(|f| **f == end).copied()
+    }
+
+    /// Named after its contents, so an unchanged song is never fetched twice.
+    pub fn cache_name(&self) -> String {
+        format!("{}.{}", self.file.sha256, self.extension().unwrap_or("bin"))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Part {
     pub url: String,
     pub size: u64,
     pub sha256: String,
+}
+
+impl Part {
+    pub fn valid(&self) -> bool {
+        net::is_safe_url(&self.url)
+            && self.sha256.len() == 64
+            && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.size > 0
+    }
 }
 
 impl Game {
@@ -86,7 +121,7 @@ impl Game {
             bail!("{} has nothing to download", self.id);
         }
         for part in &self.parts {
-            if !net::is_safe_url(&part.url) || part.sha256.len() != 64 || part.size == 0 {
+            if !part.valid() {
                 bail!("{} has a broken download entry", self.id);
             }
         }
@@ -157,7 +192,12 @@ pub fn parse(bytes: &[u8]) -> Result<(Catalog, Vec<String>)> {
         match serde_json::from_value::<Game>(value).map_err(anyhow::Error::from).and_then(|g| g.validate().map(|()| g))
         {
             Ok(game) if games.iter().any(|g| g.id == game.id) => problems.push(format!("{} is listed twice", game.id)),
-            Ok(game) => games.push(game),
+            Ok(mut game) => {
+                // A bad song costs the song, not the game.
+                game.songs.retain(Song::valid);
+                game.songs.truncate(music::MOST);
+                games.push(game);
+            }
             Err(error) => problems.push(error.to_string()),
         }
     }
@@ -226,6 +266,24 @@ mod tests {
         let (catalog, problems) = parse(text.as_bytes()).unwrap();
         assert_eq!(catalog.games.len(), 1);
         assert_eq!(problems.len(), 3);
+    }
+
+    #[test]
+    fn a_bad_song_does_not_cost_the_game() {
+        let sha = "a".repeat(64);
+        let song = |url: &str| format!(r#"{{"title":"T","url":"{url}","size":9,"sha256":"{sha}"}}"#);
+        let text = format!(
+            r#"{{"schema":1,"games":[{{"id":"g","name":"G","version":"1","exe":"g.exe",
+                "parts":[{{"url":"https://x/y","size":1,"sha256":"{sha}"}}],
+                "songs":[{},{},{}]}}]}}"#,
+            song("https://x/a.mp3"),
+            song("http://x/b.mp3"),
+            song("https://x/c.exe")
+        );
+        let (catalog, problems) = parse(text.as_bytes()).unwrap();
+        assert!(problems.is_empty());
+        assert_eq!(catalog.games[0].songs.len(), 1);
+        assert_eq!(catalog.games[0].songs[0].cache_name(), format!("{sha}.mp3"));
     }
 
     #[test]

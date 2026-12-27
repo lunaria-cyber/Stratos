@@ -25,7 +25,7 @@ impl Paths {
 
     pub fn at(root: PathBuf) -> Result<Self> {
         let paths = Self { root };
-        for dir in [paths.downloads(), paths.cache(), paths.work()] {
+        for dir in [paths.downloads(), paths.cache(), paths.songs(), paths.work()] {
             fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
         }
         Ok(paths)
@@ -52,6 +52,9 @@ impl Paths {
     pub fn cache(&self) -> PathBuf {
         self.root.join("cache")
     }
+    pub fn songs(&self) -> PathBuf {
+        self.cache().join("songs")
+    }
     /// Scratch space for exports and archives made while publishing.
     pub fn work(&self) -> PathBuf {
         self.root.join("work")
@@ -67,6 +70,9 @@ pub struct Settings {
     pub auto_update_games: bool,
     pub minimize_while_playing: bool,
     pub reduce_motion: bool,
+    pub music: bool,
+    /// 0 to 1.
+    pub volume: f32,
     pub developer: bool,
     pub discord: Option<crate::discord::Profile>,
     pub godot_path: Option<PathBuf>,
@@ -82,6 +88,8 @@ impl Default for Settings {
             auto_update_games: true,
             minimize_while_playing: true,
             reduce_motion: false,
+            music: true,
+            volume: 0.6,
             developer: false,
             discord: None,
             godot_path: None,

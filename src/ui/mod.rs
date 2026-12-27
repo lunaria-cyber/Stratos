@@ -303,6 +303,39 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, name: &str, explain: &str) {
     }
 }
 
+/// A fader from 0 to 1.
+pub fn slider(ui: &mut Ui, value: &mut f32, name: &str) {
+    let (rect, mut response) = ui.allocate_exact_size(vec2(240.0, 28.0), Sense::click_and_drag());
+    let track = Rect::from_min_max(
+        pos2(rect.left() + 9.0, rect.center().y - 3.0),
+        pos2(rect.right() - 9.0, rect.center().y + 3.0),
+    );
+    let mut set = *value;
+    if let Some(at) = response.interact_pointer_pos() {
+        set = (at.x - track.left()) / track.width();
+    }
+    if response.has_focus() {
+        ui.input(|i| {
+            set += 0.05 * (i.num_presses(egui::Key::ArrowRight) as f32 - i.num_presses(egui::Key::ArrowLeft) as f32);
+        });
+    }
+    let set = set.clamp(0.0, 1.0);
+    if (set - *value).abs() > f32::EPSILON {
+        *value = set;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(set), name));
+    let painter = ui.painter();
+    let x = lerp(track.x_range(), set);
+    painter.rect_filled(track, 0.0, EDGE);
+    painter.rect_filled(Rect::from_min_max(track.min, pos2(x, track.bottom())), 0.0, RED);
+    let lever = Rect::from_center_size(pos2(x, track.center().y), vec2(16.0, 26.0));
+    let lit = response.hovered() || response.dragged() || response.has_focus();
+    painter.add(Shape::convex_polygon(chamfer(lever, 4.0), if lit { Color32::WHITE } else { ASH }, Stroke::NONE));
+    painter.vline(x, lever.y_range().shrink(7.0), Stroke::new(2.0, RED));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
 pub fn heading(ui: &mut Ui, words: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(10.0, 26.0), Sense::hover());

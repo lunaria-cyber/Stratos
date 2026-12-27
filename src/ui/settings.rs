@@ -96,6 +96,21 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(26.0);
 
+        heading(ui, "Sound");
+        toggle(
+            ui,
+            &mut app.settings.music,
+            "Play a game's music on its page",
+            "It stops while you play, and when you switch to another window.",
+        );
+        ui.add_enabled_ui(app.settings.music, |ui| {
+            ui.horizontal(|ui| {
+                super::slider(ui, &mut app.settings.volume, "Volume");
+                hint(ui, &format!("Volume {:.0}%", app.settings.volume * 100.0));
+            });
+        });
+        ui.add_space(26.0);
+
         heading(ui, "Publishing");
         toggle(
             ui,
@@ -119,7 +134,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
     });
     if app.settings != before {
-        app.save_settings();
+        app.save_soon();
     }
 }
 

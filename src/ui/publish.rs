@@ -4,6 +4,7 @@ use super::theme::*;
 use super::{Tone, body, button, caption, fill, heading, hint, picture, tabs};
 use crate::app::{App, Pick, TokenState};
 use crate::catalog;
+use crate::music;
 use crate::net::Phase;
 use crate::publish::{Source, check_draft};
 
@@ -51,7 +52,11 @@ fn picker(app: &mut App, ui: &mut Ui) {
 
 fn running(app: &mut App, ui: &mut Ui, progress: &crate::net::Progress) {
     let phase = progress.phase();
-    ui.label(RichText::new(format!("Publishing {}", app.draft.name)).font(sign(46.0)).color(BONE));
+    ui.label(
+        RichText::new(format!("{} {}", if app.page_only { "Updating" } else { "Publishing" }, app.draft.name))
+            .font(sign(46.0))
+            .color(BONE),
+    );
     ui.add_space(12.0);
     for (step, label) in [
         (Phase::Exporting, "Export the game from Godot"),
@@ -59,7 +64,7 @@ fn running(app: &mut App, ui: &mut Ui, progress: &crate::net::Progress) {
         (Phase::Uploading, "Upload to GitHub"),
     ] {
         let godot = matches!(&app.source, Some(Ok(Source::Godot(_))));
-        if step == Phase::Exporting && !godot {
+        if step != Phase::Uploading && (app.page_only || (step == Phase::Exporting && !godot)) {
             continue;
         }
         let (now, at) = (phase as u8, step as u8);
@@ -188,23 +193,31 @@ fn form(app: &mut App, ui: &mut Ui) {
             .margin(Margin::symmetric(8, 6)),
     );
 
+    songs(app, ui);
+
     ui.add_space(14.0);
     let live = app.catalog.games.iter().find(|g| g.id == app.draft.id).map(|g| g.version.clone());
+    // The same version means the game itself has not changed, only its page.
+    let page_only = live.as_deref() == Some(&app.draft.version);
     let problem = check_draft(&app.draft).err().map(|e| e.to_string()).or_else(|| {
-        (live.as_deref() == Some(&app.draft.version))
-            .then(|| format!("{} is already live. Raise the version to publish an update", app.draft.version))
+        (!page_only && needs_godot && app.godot().is_none()).then(|| "choose the Godot editor first".into())
     });
-    let problem =
-        problem.or_else(|| (needs_godot && app.godot().is_none()).then(|| "choose the Godot editor first".into()));
     ui.horizontal(|ui| {
-        let text = if live.is_some() { "Publish update" } else { "Publish" };
+        let text = match (&live, page_only) {
+            (_, true) => "Save changes",
+            (Some(_), _) => "Publish update",
+            (None, _) => "Publish",
+        };
         ui.add_enabled_ui(problem.is_none(), |ui| {
             if button(ui, text, Tone::Primary).clicked() {
-                app.publish();
+                app.publish(page_only);
             }
         });
         match &problem {
             Some(why) => hint(ui, &super::sentence(why)),
+            None if page_only => {
+                hint(ui, "Changes the page, cover and songs. To send out a new build, raise the version.");
+            }
             None => hint(ui, "Everyone with Stratos will be able to install it."),
         }
     });
@@ -228,6 +241,52 @@ fn form(app: &mut App, ui: &mut Ui) {
             app.confirm_unpublish = true;
         }
     }
+}
+
+fn songs(app: &mut App, ui: &mut Ui) {
+    caption(ui, "Songs");
+    hint(ui, "They play behind the game's page in the library. Only add music you made or have permission to share.");
+    let live: Vec<String> = app
+        .catalog
+        .games
+        .iter()
+        .find(|g| g.id == app.draft.id)
+        .map(|g| g.songs.iter().map(|s| s.title.clone()).collect())
+        .unwrap_or_default();
+    let untouched = app.draft.songs.is_none() && !live.is_empty();
+    if untouched {
+        body(ui, &format!("Published now: {}", live.join(", ")));
+    }
+    let mut remove = None;
+    for (index, path) in app.draft.songs.clone().into_iter().flatten().enumerate() {
+        ui.horizontal(|ui| {
+            let heard = app.preview.as_ref() == Some(&path);
+            if button(ui, if heard { "Stop" } else { "Listen" }, Tone::Plain).clicked() {
+                app.preview = (!heard).then(|| path.clone());
+            }
+            let title = super::library::elide(ui, &music::title(&path), bold(16.0), 330.0);
+            ui.label(RichText::new(title).font(bold(16.0)).color(BONE));
+            if let Some(length) = app.song_lengths.get(&path) {
+                hint(ui, &format!("{}:{:02}", length.as_secs() / 60, length.as_secs() % 60));
+            }
+            if button(ui, "Remove", Tone::Danger).clicked() {
+                remove = Some(index);
+            }
+        });
+    }
+    if let (Some(index), Some(songs)) = (remove, &mut app.draft.songs) {
+        songs.remove(index);
+        app.preview = None;
+    }
+    ui.horizontal(|ui| {
+        let label = if untouched { "Replace songs" } else { "Add songs" };
+        if button(ui, label, Tone::Plain).clicked() {
+            app.pick_songs();
+        }
+        if untouched && button(ui, "Remove all", Tone::Danger).clicked() {
+            app.draft.songs = Some(Vec::new());
+        }
+    });
 }
 
 fn cover(app: &mut App, ui: &mut Ui) {

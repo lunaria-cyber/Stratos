@@ -10,6 +10,7 @@ use eframe::egui::{self, ColorImage, Key, Rect, TextureHandle, TextureOptions, U
 
 use crate::catalog::{self, Catalog, Game};
 use crate::config::{self, Installed, Library, Paths, Settings};
+use crate::music::{self, Music};
 use crate::net::{Cancelled, Phase, Progress};
 use crate::publish::{self, Draft, Source};
 use crate::ui::chamber::{Chamber, Room};
@@ -62,6 +63,12 @@ pub enum SignIn {
     Failed(String),
 }
 
+enum SongState {
+    Fetching,
+    Ready(PathBuf),
+    Failed(Instant),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Pick {
     Library,
@@ -86,6 +93,10 @@ enum Event {
     Godot(Vec<PathBuf>),
     InstalledToPc(Result<PathBuf>),
     SignedIn(Result<discord::Profile>),
+    /// A song arrived from the server, or did not.
+    Song(String, Option<PathBuf>),
+    /// Songs chosen for the publish form.
+    Chosen(Vec<(PathBuf, Result<Option<Duration>>)>),
 }
 
 struct Speed {
@@ -123,6 +134,11 @@ pub struct App {
     pub publishing: Option<Arc<Progress>>,
     pub publish_error: Option<String>,
     pub confirm_unpublish: bool,
+    /// Only the page, cover and songs are being changed.
+    pub page_only: bool,
+    /// The song being tried out in the publish form.
+    pub preview: Option<PathBuf>,
+    pub song_lengths: HashMap<PathBuf, Duration>,
     pub token: TokenState,
     pub token_input: String,
     pub godot_searching: bool,
@@ -134,6 +150,11 @@ pub struct App {
     active: Option<(String, Arc<Progress>)>,
     running: HashMap<String, Instant>,
     covers: HashMap<String, Option<TextureHandle>>,
+    music: Music,
+    songs: HashMap<String, SongState>,
+    /// Titles of what the player was given, in the same order.
+    playlist: Vec<String>,
+    unsaved: bool,
     speed: Speed,
     games_checked: Instant,
     launcher_checked: Instant,
@@ -155,6 +176,7 @@ impl App {
         install::tidy(&settings.library(&paths));
         let catalog = catalog::cached(&paths);
         let (send, events) = channel();
+        let music = Music::start(settings.volume);
         let mut app = Self {
             settings,
             library,
@@ -181,6 +203,9 @@ impl App {
             publishing: None,
             publish_error: None,
             confirm_unpublish: false,
+            page_only: false,
+            preview: None,
+            song_lengths: HashMap::new(),
             token: TokenState::None,
             token_input: String::new(),
             godot_searching: false,
@@ -191,6 +216,10 @@ impl App {
             active: None,
             running: HashMap::new(),
             covers: HashMap::new(),
+            music,
+            songs: HashMap::new(),
+            playlist: Vec::new(),
+            unsaved: false,
             speed: Speed { at: Instant::now(), done: 0, rate: 0.0 },
             games_checked: Instant::now(),
             launcher_checked: Instant::now(),
@@ -560,6 +589,7 @@ impl App {
 
     pub fn edit_draft(&mut self, draft: Draft) {
         self.publish_error = None;
+        self.preview = None;
         self.confirm_unpublish = false;
         self.draft = draft;
         // Each version gets its own notes.
@@ -578,13 +608,16 @@ impl App {
         self.source = Some(source);
     }
 
-    pub fn publish(&mut self) {
+    /// `page_only` leaves the game itself as it is.
+    pub fn publish(&mut self, page_only: bool) {
         let Some(token) = desktop::load_token() else {
             self.token = TokenState::None;
             return;
         };
         let progress = Arc::new(Progress::default());
         self.publish_error = None;
+        self.preview = None;
+        self.page_only = page_only;
         self.publishing = Some(progress.clone());
         self.say(Level::Info, format!("publishing {} {}", self.draft.name, self.draft.version));
         let (draft, paths, godot) = (self.draft.clone(), self.paths.clone(), self.godot());
@@ -592,7 +625,11 @@ impl App {
             let log = |text: String| {
                 let _ = send.send(Event::Log(text));
             };
-            Event::Published(publish::publish(&draft, &token, godot.as_deref(), &paths, &progress, &log))
+            Event::Published(if page_only {
+                publish::save_page(&draft, &token, &paths, &progress, &log)
+            } else {
+                publish::publish(&draft, &token, godot.as_deref(), &paths, &progress, &log)
+            })
         });
     }
 
@@ -649,6 +686,92 @@ impl App {
         self.say(Level::Info, "signed out of Discord");
     }
 
+    // ------------------------------------------------------------ music
+
+    pub fn pick_songs(&mut self) {
+        let send = self.send.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new().set_title("Choose songs").add_filter("Music", music::FORMATS);
+            if let Some(paths) = dialog.pick_files() {
+                let checked = paths.into_iter().map(|p| (p.clone(), music::examine(&p))).collect();
+                let _ = send.send(Event::Chosen(checked));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// The title of the song that can be heard right now.
+    pub fn now_playing(&self) -> Option<&str> {
+        self.music.now().and_then(|i| self.playlist.get(i)).map(String::as_str)
+    }
+
+    /// Decides on every frame what should be heard, and fetches it if needed.
+    fn sound(&mut self, ctx: &egui::Context) {
+        let watching = ctx.input(|i| i.viewport().focused.unwrap_or(true) && !i.viewport().minimized.unwrap_or(false));
+        self.music.set_volume(self.settings.volume);
+        if self.view != View::Publish {
+            self.preview = None;
+        }
+        if let Some(song) = &self.preview
+            && watching
+        {
+            return self.music.play(&format!("preview {}", song.display()), vec![song.clone()]);
+        }
+        let game = self
+            .selected
+            .as_ref()
+            .filter(|_| self.settings.music && watching && !self.booting)
+            .filter(|_| self.view == View::Library && self.running.is_empty())
+            .and_then(|id| self.catalog.games.iter().find(|g| &g.id == id))
+            .filter(|g| !g.songs.is_empty());
+        let Some(game) = game else { return self.music.pause() };
+
+        let mut ready = Vec::new();
+        let mut titles = Vec::new();
+        let mut missing = None;
+        for song in &game.songs {
+            match self.songs.get(&song.file.sha256) {
+                Some(SongState::Ready(path)) => {
+                    ready.push(path.clone());
+                    titles.push(song.title.clone());
+                }
+                Some(SongState::Failed(at)) if at.elapsed() < Duration::from_secs(120) => {}
+                Some(SongState::Fetching) => missing = missing.or(Some(None)),
+                _ => missing = missing.or(Some(Some(song.clone()))),
+            }
+        }
+        let id = game.id.clone();
+        // Passing over a game on the way to another should not download its music.
+        if let Some(Some(song)) = missing
+            && self.selected_at.elapsed() > Duration::from_millis(700)
+        {
+            self.songs.insert(song.file.sha256.clone(), SongState::Fetching);
+            let folder = self.paths.songs();
+            self.spawn(move |_| {
+                let path = fetch_song(&song, &folder);
+                Event::Song(song.file.sha256, path)
+            });
+        }
+        if ready.is_empty() {
+            self.music.pause();
+        } else {
+            self.playlist = titles;
+            self.music.play(&id, ready);
+        }
+    }
+
+    /// Forgets songs that no game uses any more.
+    fn tidy_songs(&self) {
+        let used: Vec<String> =
+            self.catalog.games.iter().flat_map(|g| &g.songs).map(catalog::Song::cache_name).collect();
+        for entry in std::fs::read_dir(self.paths.songs()).into_iter().flatten().flatten() {
+            if !entry.file_name().to_str().is_some_and(|n| used.iter().any(|u| u == n.trim_end_matches(".part"))) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     // ------------------------------------------------------------ covers
 
     pub fn cover(&mut self, key: &str) -> Option<TextureHandle> {
@@ -674,6 +797,11 @@ impl App {
     }
 
     // ------------------------------------------------------------ saving
+
+    /// Saves once the mouse button is up, so dragging does not write on every step.
+    pub fn save_soon(&mut self) {
+        self.unsaved = true;
+    }
 
     pub fn save_settings(&mut self) {
         if let Err(error) = config::save(&self.paths.settings(), &self.settings) {
@@ -705,6 +833,9 @@ impl App {
                         }
                     }
                     self.catalog = catalog;
+                }
+                if changed || !self.catalog_fetched {
+                    self.tidy_songs();
                 }
                 if changed || by_hand || !self.catalog_fetched {
                     let count = self.catalog.games.len();
@@ -791,10 +922,12 @@ impl App {
                 match result {
                     Ok((game, updated)) => {
                         self.catalog.updated = updated;
-                        self.say(
-                            Level::Good,
-                            format!("{} {} is live. Players see it within a few minutes", game.name, game.version),
-                        );
+                        let what = if self.page_only {
+                            format!("the page for {} is updated", game.name)
+                        } else {
+                            format!("{} {} is live", game.name, game.version)
+                        };
+                        self.say(Level::Good, format!("{what}. Players see it within a few minutes"));
                         let mut saved = self.draft.clone();
                         saved.notes.clear();
                         self.settings.drafts.retain(|d| d.id != saved.id);
@@ -854,6 +987,35 @@ impl App {
                 self.say(Level::Good, format!("Stratos is installed in {}", path.display()));
             }
             Event::InstalledToPc(Err(error)) => self.fail("shortcuts", &error),
+            Event::Song(sha, Some(path)) => {
+                self.songs.insert(sha, SongState::Ready(path));
+            }
+            Event::Song(sha, None) => {
+                self.songs.insert(sha, SongState::Failed(Instant::now()));
+            }
+            Event::Chosen(checked) => {
+                let songs = self.draft.songs.get_or_insert_default();
+                let mut problems = Vec::new();
+                for (path, result) in checked {
+                    let title = music::title(&path);
+                    match result {
+                        Err(error) => problems.push(format!("{title} was not added: {error:#}")),
+                        Ok(_) if songs.contains(&path) => {}
+                        Ok(_) if songs.len() >= music::MOST => {
+                            problems.push(format!("{title} was not added: a game can have {} songs", music::MOST));
+                        }
+                        Ok(length) => {
+                            if let Some(length) = length {
+                                self.song_lengths.insert(path.clone(), length);
+                            }
+                            songs.push(path);
+                        }
+                    }
+                }
+                for problem in problems {
+                    self.say(Level::Bad, problem);
+                }
+            }
             Event::SignedIn(Ok(profile)) => {
                 self.sign_in = SignIn::Idle;
                 // The picture is a new file under an old name.
@@ -1014,6 +1176,17 @@ impl App {
     }
 }
 
+fn fetch_song(song: &catalog::Song, folder: &std::path::Path) -> Option<PathBuf> {
+    let path = folder.join(song.cache_name());
+    if path.is_file() {
+        return Some(path);
+    }
+    let part = folder.join(format!("{}.part", song.cache_name()));
+    net::download(std::slice::from_ref(&song.file), &part, &Progress::default()).ok()?;
+    std::fs::rename(&part, &path).ok()?;
+    Some(path)
+}
+
 fn cached_cover(url: &str, cache: &std::path::Path) -> Option<Vec<u8>> {
     use sha2::Digest;
     let file = cache.join(format!("{}.img", &net::hex(&sha2::Sha256::digest(url.as_bytes()))[..24]));
@@ -1037,6 +1210,11 @@ impl eframe::App for App {
             self.check_launcher();
         }
         self.measure_speed();
+        self.sound(ctx);
+        if self.unsaved && !ctx.input(|i| i.pointer.any_down()) {
+            self.unsaved = false;
+            self.save_settings();
+        }
         if self.lift_off.is_some_and(|at| at.elapsed() > Duration::from_millis(1000)) {
             self.lift_off = None;
             if self.settings.minimize_while_playing && !self.running.is_empty() {

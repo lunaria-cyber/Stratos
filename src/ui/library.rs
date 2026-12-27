@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use super::theme::*;
-use super::{Tone, body, button, decode, fill, hint, lean, long_date, picture, playtime, size, tilted};
+use super::{Tone, body, button, chamfer, decode, fill, hint, lean, long_date, picture, playtime, size, tilted};
 use crate::app::{App, GameState};
 use crate::catalog::Game;
 use crate::net::Phase;
@@ -20,6 +20,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let strip = Rect::from_min_max(pos2(full.left(), full.bottom() - STRIP), full.max);
     let stage = Rect::from_min_max(full.min + vec2(MARGIN, 24.0), pos2(full.right() - MARGIN, strip.top() - 10.0));
     title_block(app, ui, stage, &game);
+    if !game.songs.is_empty() {
+        music_chip(app, ui, stage);
+    }
     cards(app, ui, strip);
     dossier(app, ui, full, &game);
 }
@@ -81,6 +84,62 @@ fn title_block(app: &mut App, ui: &mut Ui, stage: Rect, game: &Game) {
     painter.galley_with_override_text_color(rect.min, galley, BONE);
 }
 
+/// What is playing, at the lower right. A click turns the music off or on.
+fn music_chip(app: &mut App, ui: &mut Ui, stage: Rect) {
+    let on = app.settings.music;
+    let playing = app.now_playing().map(str::to_owned);
+    let words = match (&playing, on) {
+        (_, false) => "Music off".to_owned(),
+        (Some(title), _) => elide(ui, title, label(17.0), 230.0),
+        (None, _) => "Loading music".to_owned(),
+    };
+    let galley = ui.painter().layout_no_wrap(words, label(17.0), Color32::PLACEHOLDER);
+    let size = vec2(galley.size().x + 58.0, 36.0);
+    let rect = Rect::from_min_size(stage.right_bottom() - size, size);
+    let response = ui.interact(rect, Id::new("music"), Sense::click());
+    let name = if on { "Turn music off" } else { "Turn music on" };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
+    let hot = ui.ctx().animate_bool_with_time(response.id, response.hovered() || response.has_focus(), 0.12);
+    let painter = ui.painter();
+    painter.add(Shape::convex_polygon(chamfer(rect, 9.0), glass(0.86).lerp_to_gamma(BONE, hot), Stroke::NONE));
+    painter.add(Shape::closed_line(chamfer(rect.shrink(0.5), 9.0), Stroke::new(1.0, EDGE.lerp_to_gamma(BONE, hot))));
+    let moving = playing.is_some() && on && !app.settings.reduce_motion;
+    for i in 0..4u8 {
+        let n = f32::from(i);
+        let tall = if moving {
+            let t = app.uptime();
+            5.0 + 12.0 * (0.5 + 0.5 * (t * (4.1 + n * 1.7) + n * 2.0).sin()) * (0.6 + 0.4 * (t * 1.3 + n).cos())
+        } else {
+            4.0
+        };
+        let x = rect.left() + 15.0 + n * 6.0;
+        let bar = Rect::from_min_max(pos2(x, rect.center().y + 8.0 - tall), pos2(x + 4.0, rect.center().y + 8.0));
+        painter.rect_filled(bar, 0.0, if on { RED } else { EDGE });
+    }
+    painter.galley(
+        pos2(rect.left() + 46.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        BONE.lerp_to_gamma(BLACK, hot),
+    );
+    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(name).clicked() {
+        app.settings.music = !on;
+        app.save_soon();
+    }
+}
+
+/// How big the game is. Shown until it is installed.
+fn how_big(ui: &mut Ui, game: &Game) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let download = size(game.download_size());
+        if game.installed_size == 0 {
+            return hint(ui, &format!("{download} to download"));
+        }
+        ui.label(RichText::new(size(game.installed_size)).font(bold(19.0)).color(BONE));
+        hint(ui, &format!("on your PC, {download} to download"));
+    });
+}
+
 fn first_line(words: &str) -> String {
     let line = words.lines().next().unwrap_or_default();
     if line.chars().count() <= 140 {
@@ -110,9 +169,14 @@ fn actions(app: &mut App, ui: &mut Ui, game: &Game, state: &GameState) {
                     hint(ui, &more);
                 });
             });
-            if button(ui, "Cancel", Tone::Plain).clicked() {
-                app.cancel(id);
-            }
+            ui.horizontal(|ui| {
+                if button(ui, "Cancel", Tone::Plain).clicked() {
+                    app.cancel(id);
+                }
+                if !app.library.installed.contains_key(id) {
+                    how_big(ui, game);
+                }
+            });
             return;
         }
         GameState::Running => {
@@ -148,8 +212,13 @@ fn actions(app: &mut App, ui: &mut Ui, game: &Game, state: &GameState) {
         }
     });
     let note = match state {
-        GameState::Missing => format!("{} download", size(game.download_size())),
-        GameState::Queued => "Waiting for the current download".into(),
+        GameState::Missing => return how_big(ui, game),
+        GameState::Queued => {
+            if !app.library.installed.contains_key(id) {
+                how_big(ui, game);
+            }
+            "Waiting for the current download".into()
+        }
         _ => match app.library.played.get(id) {
             Some(record) => {
                 format!("Version {}. Played for {}", installed_version(app, game), playtime(record.seconds))
@@ -359,7 +428,12 @@ fn paper(ui: &mut Ui, words: &str, font: FontId, color: Color32, line: f32) {
 fn facts(app: &App, ui: &mut Ui, game: &Game) {
     let mut rows: Vec<(&str, String)> = Vec::new();
     if let Some(installed) = app.library.installed.get(&game.id) {
-        rows.push(("Installed", format!("{}, {}", installed.version, size(installed.size))));
+        rows.push(("Installed", installed.version.clone()));
+    } else if app.is_listed(&game.id) {
+        if game.installed_size > 0 {
+            rows.push(("Size on your PC", size(game.installed_size)));
+        }
+        rows.push(("Download", size(game.download_size())));
     }
     if !app.is_listed(&game.id) {
         rows.push(("Status", "No longer offered".into()));

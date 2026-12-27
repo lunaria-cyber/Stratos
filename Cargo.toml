@@ -1,6 +1,6 @@
 [package]
 name = "stratos"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.92"
 description = "A game launcher with a flight-terminal interface."
@@ -20,6 +20,7 @@ getrandom = "0.4.4"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 open = "5.4.5"
 rfd = "0.18.0"
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "flac", "wav"] }
 self-replace = "1.5.1"
 semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }

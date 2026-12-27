@@ -19,6 +19,8 @@ Stratos keeps itself and your games up to date. Both can be turned off in Settin
 - Installs, updates, repairs and removes games
 - Continues a download that was interrupted
 - Checks every download before it is used, and keeps the old version if an update fails
+- Shows how big a game is before you install it
+- Plays a game's own music on its page. The volume and an off switch are in Settings
 - Tracks how long you have played
 - Works offline with the games you have
 - Signs in with Discord and gives you a security pass. Stratos only asks for your name and picture, and keeps them on your PC
@@ -33,9 +35,13 @@ Turn on **Show publishing tools** in Settings, then:
 2. Open **Publish** and choose your game's folder:
    - a **Godot 4** project, which Stratos exports for you, or
    - a finished **Windows build** from Unity, Unreal or anything else.
-3. Fill in the name, version and cover, and publish.
+3. Fill in the name, version and cover, add songs if you like, and publish.
 
 Stratos uploads the game as a release in this repository and adds it to [`catalog/catalog.json`](catalog/catalog.json). Launchers that are already open pick it up by themselves within a few minutes, and others see it when they start. To publish an update, do the same with a higher version number.
+
+To change only the page, cover or songs of a game that is already out, keep the version as it is and choose **Save changes**. Nobody has to download the game again.
+
+A game can have up to ten songs of up to 50 MB each, as MP3, M4A, OGG Vorbis, WAV or FLAC. They end up in this public repository, so only add music you made or have permission to share.
 
 For Godot projects you need the editor version the project was made with, and its export templates (*Editor > Manage Export Templates*).
 
