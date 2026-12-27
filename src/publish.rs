@@ -600,7 +600,7 @@ impl GitHub<'_> {
 
     /// Reads the list, changes it, and writes it back. If someone else changed
     /// it in between, GitHub refuses the write and the change is made again.
-    fn edit_catalog(&self, message: &str, change: &dyn Fn(&mut Catalog)) -> Result<()> {
+    fn edit_catalog(&self, message: &str, change: &dyn Fn(&mut Catalog)) -> Result<u64> {
         for _ in 0..4 {
             let (status, file) = self.get(&format!("/contents/{CATALOG_PATH}?ref={BRANCH}"))?;
             let (mut catalog, sha) = match status {
@@ -616,6 +616,7 @@ impl GitHub<'_> {
                 code => return Err(refusal(code, &file, "read the game list")),
             };
             change(&mut catalog);
+            catalog.updated = crate::config::now().max(catalog.updated + 1);
             let mut text = serde_json::to_string_pretty(&catalog)?;
             text.push('\n');
             let mut body = json!({
@@ -627,7 +628,7 @@ impl GitHub<'_> {
                 body["sha"] = json!(sha);
             }
             match self.send("PUT", &format!("/contents/{CATALOG_PATH}"), &body)? {
-                (200 | 201, _) => return Ok(()),
+                (200 | 201, _) => return Ok(catalog.updated),
                 (409 | 422, _) => std::thread::sleep(std::time::Duration::from_secs(1)),
                 (code, answer) => return Err(refusal(code, &answer, "change the game list")),
             }
@@ -690,7 +691,7 @@ pub fn publish(
     paths: &Paths,
     progress: &Progress,
     log: Log,
-) -> Result<Game> {
+) -> Result<(Game, u64)> {
     check_draft(draft)?;
     let source = inspect(&draft.source)?;
     let github = GitHub { token };
@@ -721,7 +722,7 @@ fn build_and_send(
     work: &Path,
     progress: &Progress,
     log: Log,
-) -> Result<Game> {
+) -> Result<(Game, u64)> {
     let (folder, exe) = match source {
         Source::Godot(project) => {
             let godot = godot.context("Godot was not found. Choose the Godot editor in Settings")?;
@@ -830,10 +831,10 @@ fn build_and_send(
     };
     game.validate()?;
     log("updating the game list".into());
-    github
+    let updated = github
         .edit_catalog(&format!("Publish {} {}", game.name, game.version), &|catalog| put(catalog, &game))
         .context("the files are uploaded, but the game list could not be changed")?;
-    Ok(game)
+    Ok((game, updated))
 }
 
 fn put(catalog: &mut Catalog, game: &Game) {
@@ -849,7 +850,7 @@ fn put(catalog: &mut Catalog, game: &Game) {
 }
 
 /// Takes a game off the list. Its releases stay on GitHub.
-pub fn unpublish(id: &str, token: &str) -> Result<()> {
+pub fn unpublish(id: &str, token: &str) -> Result<u64> {
     GitHub { token }.edit_catalog(&format!("Remove {id} from the catalog"), &|catalog| {
         catalog.games.retain(|g| g.id != id);
     })

@@ -14,13 +14,17 @@ pub const SCHEMA: u32 = 1;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Catalog {
     pub schema: u32,
+    /// Unix time of the last change. GitHub can hand out an older copy for a
+    /// few minutes, and this is how the launcher tells.
+    #[serde(default)]
+    pub updated: u64,
     #[serde(default)]
     pub games: Vec<Game>,
 }
 
 impl Default for Catalog {
     fn default() -> Self {
-        Self { schema: SCHEMA, games: Vec::new() }
+        Self { schema: SCHEMA, updated: 0, games: Vec::new() }
     }
 }
 
@@ -139,6 +143,8 @@ pub fn parse(bytes: &[u8]) -> Result<(Catalog, Vec<String>)> {
     struct Loose {
         schema: u32,
         #[serde(default)]
+        updated: u64,
+        #[serde(default)]
         games: Vec<serde_json::Value>,
     }
     let loose: Loose = serde_json::from_slice(bytes).context("the game list could not be read")?;
@@ -155,7 +161,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Catalog, Vec<String>)> {
             Err(error) => problems.push(error.to_string()),
         }
     }
-    Ok((Catalog { schema: loose.schema, games }, problems))
+    Ok((Catalog { schema: loose.schema, updated: loose.updated, games }, problems))
 }
 
 pub fn fetch(paths: &Paths) -> Result<(Catalog, Vec<String>)> {
@@ -220,6 +226,12 @@ mod tests {
         let (catalog, problems) = parse(text.as_bytes()).unwrap();
         assert_eq!(catalog.games.len(), 1);
         assert_eq!(problems.len(), 3);
+    }
+
+    #[test]
+    fn lists_without_a_date_count_as_oldest() {
+        assert_eq!(parse(br#"{"schema":1,"games":[]}"#).unwrap().0.updated, 0);
+        assert_eq!(parse(br#"{"schema":1,"updated":9,"games":[]}"#).unwrap().0.updated, 9);
     }
 
     #[test]

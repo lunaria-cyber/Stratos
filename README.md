@@ -35,7 +35,7 @@ Turn on **Show publishing tools** in Settings, then:
    - a finished **Windows build** from Unity, Unreal or anything else.
 3. Fill in the name, version and cover, and publish.
 
-Stratos uploads the game as a release in this repository and adds it to [`catalog/catalog.json`](catalog/catalog.json). Everyone's launcher picks it up within about five minutes. To publish an update, do the same with a higher version number.
+Stratos uploads the game as a release in this repository and adds it to [`catalog/catalog.json`](catalog/catalog.json). Launchers that are already open pick it up by themselves within a few minutes, and others see it when they start. To publish an update, do the same with a higher version number.
 
 For Godot projects you need the editor version the project was made with, and its export templates (*Editor > Manage Export Templates*).
 

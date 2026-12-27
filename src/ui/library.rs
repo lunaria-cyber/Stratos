@@ -423,7 +423,7 @@ fn empty(app: &mut App, ui: &mut Ui) {
         let title = |ui: &mut Ui, words: &str| {
             ui.label(RichText::new(words).font(sign(84.0)).color(BONE).line_height(Some(80.0)));
         };
-        if app.catalog_loading {
+        if app.catalog_loading && !app.catalog_fetched && app.catalog_problem.is_none() {
             return title(ui, "CONNECTING");
         }
         if let Some(problem) = app.catalog_problem.clone() {

@@ -19,7 +19,10 @@ use crate::ui::{self, Tone};
 use crate::update::{self, Manifest};
 use crate::{desktop, discord, install, net};
 
-const RECHECK: Duration = Duration::from_secs(30 * 60);
+/// How often an open launcher looks for new and updated games, and for a new
+/// version of itself.
+const GAMES_EVERY: Duration = Duration::from_secs(2 * 60);
+const LAUNCHER_EVERY: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View {
@@ -76,8 +79,8 @@ enum Event {
     Updated(Manifest, Result<()>),
     Cover(String, Option<ColorImage>),
     Log(String),
-    Published(Result<Game>),
-    Unpublished(String, Result<()>),
+    Published(Result<(Game, u64)>),
+    Unpublished(String, Result<u64>),
     Token(String, bool, Result<String>),
     Picked(Pick, PathBuf),
     Godot(Vec<PathBuf>),
@@ -132,7 +135,10 @@ pub struct App {
     running: HashMap<String, Instant>,
     covers: HashMap<String, Option<TextureHandle>>,
     speed: Speed,
-    last_check: Instant,
+    games_checked: Instant,
+    launcher_checked: Instant,
+    /// A list has arrived since Stratos started.
+    pub catalog_fetched: bool,
     asked_by_hand: bool,
     close_warned: bool,
     program: Option<PathBuf>,
@@ -186,7 +192,9 @@ impl App {
             running: HashMap::new(),
             covers: HashMap::new(),
             speed: Speed { at: Instant::now(), done: 0, rate: 0.0 },
-            last_check: Instant::now(),
+            games_checked: Instant::now(),
+            launcher_checked: Instant::now(),
+            catalog_fetched: false,
             asked_by_hand: false,
             close_warned: false,
             program,
@@ -405,8 +413,8 @@ impl App {
     }
 
     /// Updates come in quietly when that setting is on.
-    fn queue_updates(&mut self) {
-        if !self.settings.auto_update_games && !self.asked_by_hand {
+    fn queue_updates(&mut self, by_hand: bool) {
+        if !self.settings.auto_update_games && !by_hand {
             return;
         }
         let ids: Vec<String> = self
@@ -448,16 +456,25 @@ impl App {
     // ------------------------------------------------------------ updates
 
     pub fn refresh(&mut self, by_hand: bool) {
-        self.last_check = Instant::now();
         self.asked_by_hand |= by_hand;
         if by_hand {
             self.say(Level::Info, "checking for updates");
         }
+        self.check_games();
+        self.check_launcher();
+    }
+
+    fn check_games(&mut self) {
+        self.games_checked = Instant::now();
         if !self.catalog_loading {
             self.catalog_loading = true;
             let paths = self.paths.clone();
             self.spawn(move |_| Event::Catalog(catalog::fetch(&paths)));
         }
+    }
+
+    fn check_launcher(&mut self) {
+        self.launcher_checked = Instant::now();
         if matches!(self.update, UpdateState::Unknown | UpdateState::Current | UpdateState::Available(_)) {
             self.update = UpdateState::Checking;
             self.spawn(|_| Event::Update(update::check()));
@@ -677,26 +694,38 @@ impl App {
             Event::Catalog(Ok((catalog, problems))) => {
                 self.catalog_loading = false;
                 self.catalog_problem = None;
-                for game in &catalog.games {
-                    if !self.catalog.games.is_empty() && !self.is_listed(&game.id) {
-                        self.say(Level::Good, format!("new game: {}", game.name));
+                let by_hand = std::mem::take(&mut self.asked_by_hand);
+                // An older copy would undo what this launcher already knows.
+                let changed = catalog.updated >= self.catalog.updated && catalog != self.catalog;
+                if changed {
+                    let known = self.catalog_fetched || !self.catalog.games.is_empty();
+                    for game in &catalog.games {
+                        if known && !self.is_listed(&game.id) {
+                            self.say(Level::Good, format!("new game: {}", game.name));
+                        }
+                    }
+                    self.catalog = catalog;
+                }
+                if changed || by_hand || !self.catalog_fetched {
+                    let count = self.catalog.games.len();
+                    self.say(Level::Info, format!("{count} {} on Stratos", if count == 1 { "game" } else { "games" }));
+                    for problem in problems {
+                        self.say(Level::Bad, format!("skipped an entry: {problem}"));
                     }
                 }
-                self.catalog = catalog;
-                let count = self.catalog.games.len();
-                self.say(Level::Info, format!("{count} {} on Stratos", if count == 1 { "game" } else { "games" }));
-                for problem in problems {
-                    self.say(Level::Bad, format!("skipped an entry: {problem}"));
-                }
+                self.catalog_fetched = true;
                 self.select_first();
-                self.queue_updates();
-                self.asked_by_hand = false;
+                self.queue_updates(by_hand);
             }
             Event::Catalog(Err(error)) => {
                 self.catalog_loading = false;
-                self.asked_by_hand = false;
+                let by_hand = std::mem::take(&mut self.asked_by_hand);
+                // Said once when the connection goes, not every two minutes.
+                let news = self.catalog_problem.is_none();
                 self.catalog_problem = Some(format!("{error:#}"));
-                self.fail("game list", &error);
+                if news || by_hand {
+                    self.fail("game list", &error);
+                }
             }
             Event::Installed(id, result) => {
                 self.active = None;
@@ -730,7 +759,7 @@ impl App {
                 if self.settings.minimize_while_playing && self.running.is_empty() {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 }
-                self.queue_updates();
+                self.queue_updates(false);
             }
             Event::Update(Ok(None)) => self.update = UpdateState::Current,
             Event::Update(Ok(Some(manifest))) => {
@@ -760,10 +789,11 @@ impl App {
             Event::Published(result) => {
                 self.publishing = None;
                 match result {
-                    Ok(game) => {
+                    Ok((game, updated)) => {
+                        self.catalog.updated = updated;
                         self.say(
                             Level::Good,
-                            format!("{} {} is live. Players see it within about five minutes", game.name, game.version),
+                            format!("{} {} is live. Players see it within a few minutes", game.name, game.version),
                         );
                         let mut saved = self.draft.clone();
                         saved.notes.clear();
@@ -785,11 +815,9 @@ impl App {
                     }
                 }
             }
-            Event::Unpublished(id, Ok(())) => {
-                self.say(
-                    Level::Good,
-                    format!("{id} is off Stratos. The change reaches players within about five minutes"),
-                );
+            Event::Unpublished(id, Ok(updated)) => {
+                self.catalog.updated = updated;
+                self.say(Level::Good, format!("{id} is off Stratos. The change reaches players within a few minutes"));
                 self.catalog.games.retain(|g| g.id != id);
                 self.select_first();
             }
@@ -1002,8 +1030,11 @@ impl eframe::App for App {
         while let Ok(event) = self.events.try_recv() {
             self.handle(event);
         }
-        if self.last_check.elapsed() > RECHECK {
-            self.refresh(false);
+        if self.games_checked.elapsed() > GAMES_EVERY {
+            self.check_games();
+        }
+        if self.launcher_checked.elapsed() > LAUNCHER_EVERY {
+            self.check_launcher();
         }
         self.measure_speed();
         if self.lift_off.is_some_and(|at| at.elapsed() > Duration::from_millis(1000)) {
@@ -1014,7 +1045,7 @@ impl eframe::App for App {
         }
         let busy =
             self.active.is_some() || self.publishing.is_some() || matches!(self.update, UpdateState::Fetching(..));
-        ctx.request_repaint_after(if busy { Duration::from_millis(100) } else { RECHECK });
+        ctx.request_repaint_after(if busy { Duration::from_millis(100) } else { GAMES_EVERY });
 
         // Closing half way through an upload would leave an unfinished release on GitHub.
         if ctx.input(|i| i.viewport().close_requested()) && self.publishing.is_some() && !self.close_warned {
