@@ -20,6 +20,7 @@ use zip::write::SimpleFileOptions;
 
 use crate::catalog::{self, CATALOG_PATH, Catalog, Game, Part, Song, valid_id, valid_version};
 use crate::config::Paths;
+use crate::icon;
 use crate::music;
 use crate::net::{self, BRANCH, Phase, Progress, REPO, agent, endpoints, friendly};
 
@@ -39,6 +40,8 @@ pub struct Draft {
     pub description: String,
     pub notes: String,
     pub cover: Option<PathBuf>,
+    /// Replaces the icon of the game's program.
+    pub icon: Option<PathBuf>,
     /// `None` leaves the songs that are already published alone.
     pub songs: Option<Vec<PathBuf>>,
     /// Which program starts the game. Empty means "work it out".
@@ -417,10 +420,44 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<(PathBuf, String, u64)>) -> 
     Ok(())
 }
 
-/// Returns the unpacked size.
-fn pack(folder: &Path, archive: &Path, progress: &Progress) -> Result<u64> {
+/// A file that goes into the archive in place of the one in the folder.
+struct Swap {
+    name: String,
+    file: PathBuf,
+}
+
+/// Makes copies of the game's programs with a new icon. The build folder
+/// itself is never changed.
+fn swap_icons(folder: &Path, exe: &str, picture: &image::RgbaImage, work: &Path, log: Log) -> Result<Vec<Swap>> {
     let mut files = Vec::new();
     collect(folder, folder, &mut files)?;
+    let mut swaps = Vec::new();
+    for (path, name, _) in files {
+        // An Unreal game starts a second program, and that one owns the window.
+        if name != exe && !name.to_ascii_lowercase().ends_with("-win64-shipping.exe") {
+            continue;
+        }
+        let file = work.join(format!("icon-{}.exe", swaps.len()));
+        let signed =
+            icon::apply(&path, picture, &file).with_context(|| format!("could not change the icon of {name}"))?;
+        if signed {
+            log(format!("{name} was signed. The signature is left out, because it does not cover the new icon"));
+        }
+        swaps.push(Swap { name, file });
+    }
+    Ok(swaps)
+}
+
+/// Returns the unpacked size.
+fn pack(folder: &Path, archive: &Path, swaps: &[Swap], progress: &Progress) -> Result<u64> {
+    let mut files = Vec::new();
+    collect(folder, folder, &mut files)?;
+    for (path, name, size) in &mut files {
+        if let Some(swap) = swaps.iter().find(|s| s.name == *name) {
+            path.clone_from(&swap.file);
+            *size = fs::metadata(path)?.len();
+        }
+    }
     let total = files.iter().map(|f| f.2).sum();
     progress.begin(Phase::Packing, total);
     let mut zip = zip::ZipWriter::new(File::create(archive)?);
@@ -813,8 +850,9 @@ fn build_and_send(
     progress: &Progress,
     log: Log,
 ) -> Result<(Game, u64)> {
-    // Looked at first, so a bad song does not turn up after a long export.
+    // Looked at first, so a bad song or picture does not turn up after a long export.
     let media = gather_media(draft, work)?;
+    let picture = draft.icon.as_deref().map(icon::open).transpose()?;
     let (folder, exe) = match source {
         Source::Godot(project) => {
             let godot = godot.context("Godot was not found. Choose the Godot editor in Settings")?;
@@ -833,9 +871,17 @@ fn build_and_send(
         }
     };
 
+    let swaps = match &picture {
+        Some(picture) => {
+            log("changing the icon".into());
+            swap_icons(&folder, &exe, picture, work, log)?
+        }
+        None => Vec::new(),
+    };
+
     log("packing files".into());
     let archive = work.join("game.zip");
-    let installed_size = pack(&folder, &archive, progress)?;
+    let installed_size = pack(&folder, &archive, &swaps, progress)?;
     let pieces = slices(&archive, PART_SIZE)?;
 
     progress.begin(
@@ -1117,6 +1163,24 @@ mod tests {
         assert_eq!(catalog.games.len(), 1);
         assert_eq!(catalog.games[0].version, "2");
         assert_eq!(catalog.games[0].cover.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn a_swapped_file_is_packed_and_the_build_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("Game.exe"), "old").unwrap();
+        fs::write(build.join("data.pck"), "data").unwrap();
+        fs::write(dir.path().join("new.exe"), "newer").unwrap();
+        let archive = dir.path().join("game.zip");
+        let swaps = [Swap { name: "Game.exe".into(), file: dir.path().join("new.exe") }];
+        assert_eq!(pack(&build, &archive, &swaps, &Progress::default()).unwrap(), 9);
+        let mut zip = zip::ZipArchive::new(File::open(&archive).unwrap()).unwrap();
+        let mut packed = String::new();
+        zip.by_name("Game.exe").unwrap().read_to_string(&mut packed).unwrap();
+        assert_eq!(packed, "newer");
+        assert_eq!(fs::read_to_string(build.join("Game.exe")).unwrap(), "old");
     }
 
     #[test]

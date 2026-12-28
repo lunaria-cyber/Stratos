@@ -178,6 +178,7 @@ fn form(app: &mut App, ui: &mut Ui) {
             cover(app, ui);
         });
     });
+    icon(app, ui);
     caption(ui, "Description");
     ui.add(
         TextEdit::multiline(&mut app.draft.description)
@@ -241,6 +242,49 @@ fn form(app: &mut App, ui: &mut Ui) {
             app.confirm_unpublish = true;
         }
     }
+}
+
+fn icon(app: &mut App, ui: &mut Ui) {
+    caption(ui, "Icon");
+    ui.horizontal(|ui| {
+        let (rect, response) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Choose an icon"));
+        let edge = if response.hovered() || response.has_focus() { BONE } else { EDGE };
+        ui.painter().rect_filled(rect, 0.0, BLACK);
+        let texture = app.draft.icon.clone().and_then(|p| app.cover(&format!("file:{}", p.display())));
+        match texture {
+            Some(texture) => {
+                // Shown whole, the way it goes into the icon.
+                let size = texture.size_vec2();
+                let inside = rect.shrink(6.0);
+                let fitted = egui::Rect::from_center_size(rect.center(), size * (inside.width() / size.max_elem()));
+                let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().add(picture(texture.id(), fitted, whole, Color32::WHITE));
+            }
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, ".exe", bold(15.0), ASH);
+            }
+        }
+        ui.painter().add(Shape::rect_stroke(rect, 0.0, Stroke::new(1.0, edge), StrokeKind::Inside));
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            app.pick(Pick::Icon);
+        }
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let chosen = app.draft.icon.is_some();
+                if button(ui, if chosen { "Change icon" } else { "Choose icon" }, Tone::Plain).clicked() {
+                    app.pick(Pick::Icon);
+                }
+                if chosen && button(ui, "Remove", Tone::Danger).clicked() {
+                    app.draft.icon = None;
+                }
+            });
+            hint(
+                ui,
+                "Replaces the icon of the game's .exe. It is part of the game, so a new icon needs a new version.",
+            );
+        });
+    });
 }
 
 fn songs(app: &mut App, ui: &mut Ui) {

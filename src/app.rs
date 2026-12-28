@@ -75,6 +75,7 @@ pub enum Pick {
     Godot,
     Source,
     Cover,
+    Icon,
 }
 
 enum Event {
@@ -656,6 +657,10 @@ impl App {
                     .set_title("Choose a cover image")
                     .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
                     .pick_file(),
+                Pick::Icon => dialog
+                    .set_title("Choose an icon")
+                    .add_filter("Images", &["png", "ico", "jpg", "jpeg", "webp"])
+                    .pick_file(),
             };
             if let Some(path) = chosen {
                 let _ = send.send(Event::Picked(what, path));
@@ -974,6 +979,10 @@ impl App {
                 self.save_settings();
             }
             Event::Picked(Pick::Cover, path) => self.draft.cover = Some(path),
+            Event::Picked(Pick::Icon, path) => match crate::icon::open(&path) {
+                Ok(_) => self.draft.icon = Some(path),
+                Err(error) => self.fail("icon", &error),
+            },
             Event::Picked(Pick::Source, path) => {
                 self.draft.exe.clear();
                 self.draft.source = path;

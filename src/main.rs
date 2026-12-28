@@ -5,6 +5,7 @@ mod catalog;
 mod config;
 mod desktop;
 mod discord;
+mod icon;
 mod install;
 mod music;
 mod net;
