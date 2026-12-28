@@ -115,6 +115,24 @@ mod imp {
         Ok(exe)
     }
 
+    /// Keeps the PC from going to sleep by itself while this exists.
+    pub struct Awake;
+
+    impl Awake {
+        pub fn new() -> Self {
+            use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+            Self
+        }
+    }
+
+    impl Drop for Awake {
+        fn drop(&mut self) {
+            use windows::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        }
+    }
+
     pub fn focus_running() {
         unsafe {
             if let Ok(window) = FindWindowW(windows::core::w!("Window Class"), &HSTRING::from(WINDOW_TITLE)) {
@@ -140,6 +158,12 @@ mod imp {
     }
     pub fn install_to_pc() -> Result<PathBuf> {
         anyhow::bail!("shortcuts are only available on Windows")
+    }
+    pub struct Awake;
+    impl Awake {
+        pub fn new() -> Self {
+            Self
+        }
     }
     pub fn focus_running() {}
 }

@@ -2,7 +2,7 @@ use eframe::egui::{self, Color32, Frame, Margin, RichText, Sense, Shape, Stroke,
 
 use super::theme::*;
 use super::{Tone, body, button, caption, fill, heading, hint, picture, tabs};
-use crate::app::{App, Pick, TokenState};
+use crate::app::{App, Pick, TokenState, Work};
 use crate::catalog;
 use crate::music;
 use crate::net::Phase;
@@ -21,10 +21,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             running(app, ui, &progress);
             return;
         }
+        unfinished(app, ui);
         if let Some(why) = &app.publish_error {
             Frame::new().fill(BLACK).stroke(Stroke::new(1.0, RED)).inner_margin(14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Nothing was published").font(bold(16.0)).color(RED_INK));
+                ui.label(RichText::new("Not published yet").font(bold(16.0)).color(RED_INK));
                 body(ui, why);
             });
             ui.add_space(14.0);
@@ -32,6 +33,41 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         picker(app, ui);
         form(app, ui);
     });
+}
+
+/// Offers to go on with uploads that stopped half way.
+fn unfinished(app: &mut App, ui: &mut Ui) {
+    for job in app.unfinished.clone() {
+        Frame::new().fill(BLACK).stroke(Stroke::new(1.0, BONE)).inner_margin(16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = format!("{} {} is not finished uploading", job.draft.name, job.draft.version);
+            ui.label(RichText::new(title).font(bold(17.0)).color(BONE));
+            if app.confirm_discard {
+                body(ui, "Throw away the packed game and everything uploaded so far?");
+            } else {
+                body(ui, "What is already on GitHub is kept. Continue to send only the rest.");
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if app.confirm_discard {
+                    if button(ui, "Throw it away", Tone::Danger).clicked() {
+                        app.discard(job.clone());
+                    }
+                    if button(ui, "Keep it", Tone::Plain).clicked() {
+                        app.confirm_discard = false;
+                    }
+                } else {
+                    if button(ui, "Continue upload", Tone::Primary).clicked() {
+                        app.publish(Work::Resume(Box::new(job.clone())));
+                    }
+                    if button(ui, "Discard", Tone::Danger).clicked() {
+                        app.confirm_discard = true;
+                    }
+                }
+            });
+        });
+        ui.add_space(16.0);
+    }
 }
 
 fn picker(app: &mut App, ui: &mut Ui) {
@@ -53,9 +89,13 @@ fn picker(app: &mut App, ui: &mut Ui) {
 fn running(app: &mut App, ui: &mut Ui, progress: &crate::net::Progress) {
     let phase = progress.phase();
     ui.label(
-        RichText::new(format!("{} {}", if app.page_only { "Updating" } else { "Publishing" }, app.draft.name))
-            .font(sign(46.0))
-            .color(BONE),
+        RichText::new(format!(
+            "{} {}",
+            if app.working_on == Work::Page { "Updating" } else { "Publishing" },
+            app.draft.name
+        ))
+        .font(sign(46.0))
+        .color(BONE),
     );
     ui.add_space(12.0);
     for (step, label) in [
@@ -64,7 +104,7 @@ fn running(app: &mut App, ui: &mut Ui, progress: &crate::net::Progress) {
         (Phase::Uploading, "Upload to GitHub"),
     ] {
         let godot = matches!(&app.source, Some(Ok(Source::Godot(_))));
-        if step != Phase::Uploading && (app.page_only || (step == Phase::Exporting && !godot)) {
+        if step != Phase::Uploading && (app.working_on != Work::Whole || (step == Phase::Exporting && !godot)) {
             continue;
         }
         let (now, at) = (phase as u8, step as u8);
@@ -81,8 +121,21 @@ fn running(app: &mut App, ui: &mut Ui, progress: &crate::net::Progress) {
             ui.label(RichText::new(label).font(text(17.0)).color(if now == at { BONE } else { ASH }));
         });
     }
+    ui.add_space(8.0);
+    if progress.stalled() {
+        ui.label(RichText::new("The connection dropped").font(bold(16.0)).color(RED_INK));
+        body(ui, "Stratos keeps trying, and goes on from the last piece that arrived.");
+    } else if phase == Phase::Uploading {
+        body(ui, &app.upload_text(progress));
+    }
+    if phase == Phase::Uploading {
+        hint(
+            ui,
+            "The PC stays awake while this runs, as long as the lid is open. You can stop and continue another time.",
+        );
+    }
     ui.add_space(12.0);
-    if button(ui, "Cancel", Tone::Plain).clicked() {
+    if button(ui, if phase == Phase::Uploading { "Stop" } else { "Cancel" }, Tone::Plain).clicked() {
         progress.cancel();
     }
 }
@@ -211,7 +264,7 @@ fn form(app: &mut App, ui: &mut Ui) {
         };
         ui.add_enabled_ui(problem.is_none(), |ui| {
             if button(ui, text, Tone::Primary).clicked() {
-                app.publish(page_only);
+                app.publish(if page_only { Work::Page } else { Work::Whole });
             }
         });
         match &problem {

@@ -24,8 +24,10 @@ use crate::icon;
 use crate::music;
 use crate::net::{self, BRANCH, Phase, Progress, REPO, agent, endpoints, friendly};
 
-/// GitHub accepts files up to 2 GiB, so bigger archives are cut below that.
-const PART_SIZE: u64 = 1_900_000_000;
+/// Games are sent in pieces of this size. A dropped connection costs one piece.
+const PIECE: u64 = if cfg!(feature = "test-endpoints") { 5_000_000 } else { 100_000_000 };
+/// GitHub allows 1000 files in a release, so enormous games get bigger pieces.
+const MOST_PIECES: u64 = 800;
 const PRESET_PLATFORM: &str = "Windows Desktop";
 
 /// What the publish form holds.
@@ -584,21 +586,12 @@ fn send_media(
     draft: &Draft,
     progress: &Progress,
 ) -> Result<Page> {
-    let (_, there) = github.get(&format!("/releases/{release}/assets?per_page=100"))?;
+    let there = github.assets(release)?;
     let mut cover = None;
     let mut songs = Vec::new();
     for item in media {
-        let found = there.as_array().into_iter().flatten().find(|a| a["name"] == item.name.as_str());
-        let done = found.is_some_and(|a| a["size"].as_u64() == Some(item.size) && a["state"] == "uploaded");
-        if done {
-            progress.add(item.size);
-        } else {
-            if found.is_some() {
-                github.drop_partial(release, &item.name)?;
-            }
-            let whole = Slice { start: 0, size: item.size, sha256: String::new() };
-            github.upload(release, &item.name, &item.file, &whole, progress)?;
-        }
+        let whole = Slice { start: 0, size: item.size, sha256: item.sha256.clone() };
+        github.upload_once(release, &item.name, &item.file, &whole, &there, progress)?;
         let url = asset_url(tag, &item.name);
         if item.title.is_empty() {
             cover = Some(url);
@@ -612,6 +605,61 @@ fn send_media(
 
 fn asset_url(tag: &str, name: &str) -> String {
     format!("{}/{REPO}/releases/download/{tag}/{name}", endpoints().web)
+}
+
+/// How often a piece is tried before giving up. With the waits in between,
+/// the connection can be gone for about half an hour.
+const PATIENCE: u64 = 35;
+
+fn wait_before(attempt: u64) -> u64 {
+    if cfg!(any(test, feature = "test-endpoints")) { 1 } else { (attempt * 5).min(60) }
+}
+
+enum Trouble {
+    /// Worth another try.
+    Passing(anyhow::Error),
+    /// The name is still in use by the half of a file that got through.
+    /// Clearing it away once or twice is enough, if that is really the reason.
+    Taken(anyhow::Error),
+    Final(anyhow::Error),
+}
+
+/// Answers that go away by themselves: busy servers, and limits on how much may
+/// be sent in an hour.
+fn passes(status: u16, answer: &Value) -> bool {
+    match status {
+        408 | 429 | 500..=599 => true,
+        403 => answer["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("rate limit")),
+        _ => false,
+    }
+}
+
+/// A file in a release.
+#[derive(Debug)]
+struct Asset {
+    id: u64,
+    name: String,
+    size: u64,
+    complete: bool,
+    digest: Option<String>,
+}
+
+impl Asset {
+    fn read(value: &Value) -> Option<Self> {
+        Some(Self {
+            id: value["id"].as_u64()?,
+            name: value["name"].as_str()?.to_owned(),
+            size: value["size"].as_u64().unwrap_or(0),
+            complete: value["state"] == "uploaded",
+            digest: value["digest"].as_str().map(str::to_owned),
+        })
+    }
+
+    /// Only a matching checksum counts. Players could not install the game if
+    /// one piece came from another build.
+    fn holds(&self, slice: &Slice) -> bool {
+        self.complete && self.size == slice.size && self.digest.as_deref() == Some(&format!("sha256:{}", slice.sha256))
+    }
 }
 
 struct GitHub<'a> {
@@ -664,7 +712,83 @@ impl GitHub<'_> {
         Ok(response.status().as_u16())
     }
 
+    /// Sends a file unless the release already holds exactly the same one.
+    fn upload_once(
+        &self,
+        release: u64,
+        name: &str,
+        file: &Path,
+        slice: &Slice,
+        there: &[Asset],
+        progress: &Progress,
+    ) -> Result<()> {
+        if let Some(asset) = there.iter().find(|a| a.name == name) {
+            if asset.holds(slice) {
+                progress.skip(slice.size);
+                return Ok(());
+            }
+            self.drop_asset(asset.id)?;
+        }
+        self.upload(release, name, file, slice, progress)
+    }
+
+    /// Keeps trying for a good while, because a big game takes long enough to
+    /// send that the connection is likely to drop at some point.
     fn upload(&self, release: u64, name: &str, file: &Path, slice: &Slice, progress: &Progress) -> Result<()> {
+        let before = progress.done.load(std::sync::atomic::Ordering::Relaxed);
+        let mut attempt = 0u64;
+        loop {
+            progress.check()?;
+            progress.set(before);
+            let result = if attempt == 0 {
+                self.upload_attempt(release, name, file, slice, progress)
+            } else {
+                // The last try can have left half a file with the same name, or
+                // have arrived after all.
+                self.assets(release).map_err(Trouble::Passing).and_then(|there| {
+                    match there.iter().find(|a| a.name == name) {
+                        Some(asset) if asset.holds(slice) => {
+                            progress.set(before + slice.size);
+                            return Ok(());
+                        }
+                        Some(asset) => self.drop_asset(asset.id).map_err(Trouble::Passing)?,
+                        None => {}
+                    }
+                    self.upload_attempt(release, name, file, slice, progress)
+                })
+            };
+            progress.check()?;
+            match result {
+                Ok(()) => {
+                    progress.set_stalled(false);
+                    return Ok(());
+                }
+                Err(Trouble::Final(error)) => return Err(error),
+                Err(Trouble::Taken(error)) if attempt >= 4 => return Err(error),
+                Err(Trouble::Passing(error) | Trouble::Taken(error)) => {
+                    attempt += 1;
+                    progress.set_stalled(true);
+                    progress.set(before);
+                    if attempt >= PATIENCE {
+                        return Err(error).context("the connection kept dropping");
+                    }
+                    for _ in 0..wait_before(attempt) * 10 {
+                        progress.check()?;
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+
+    fn upload_attempt(
+        &self,
+        release: u64,
+        name: &str,
+        file: &Path,
+        slice: &Slice,
+        progress: &Progress,
+    ) -> std::result::Result<(), Trouble> {
         struct Counted<'a> {
             inner: std::io::Take<File>,
             progress: &'a Progress,
@@ -675,51 +799,77 @@ impl GitHub<'_> {
                     return Err(std::io::Error::other("cancelled"));
                 }
                 let got = self.inner.read(buffer)?;
+                // It is only asked for more once there is a connection again.
+                self.progress.set_stalled(false);
                 self.progress.add(got as u64);
                 Ok(got)
             }
         }
-        let before = progress.done.load(std::sync::atomic::Ordering::Relaxed);
-        let mut last = anyhow!("upload failed");
-        for attempt in 0..3 {
-            progress.check()?;
-            progress.set(before);
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(2 * attempt));
-                self.drop_partial(release, name)?;
-            }
+        let open = || -> Result<File> {
             let mut handle = File::open(file)?;
             handle.seek(SeekFrom::Start(slice.start))?;
-            let mut body = Counted { inner: handle.take(slice.size), progress };
-            let sent = agent()
-                .post(format!("{}/repos/{REPO}/releases/{release}/assets?name={name}", endpoints().uploads))
-                .header("authorization", format!("Bearer {}", self.token))
-                .header("content-type", "application/octet-stream")
-                .header("content-length", slice.size.to_string())
-                .send(SendBody::from_reader(&mut body))
-                .map_err(friendly)
-                .and_then(Self::read);
-            progress.check()?;
-            match sent {
-                Ok((201, _)) => return Ok(()),
-                Ok((status, answer)) => last = refusal(status, &answer, "upload a file"),
-                Err(error) => last = error,
-            }
+            Ok(handle)
+        };
+        let handle = open().map_err(Trouble::Final)?;
+        let mut body = Counted { inner: handle.take(slice.size), progress };
+        let (status, answer) = agent()
+            .post(format!("{}/repos/{REPO}/releases/{release}/assets?name={name}", endpoints().uploads))
+            .config()
+            // GitHub needs a moment to store what it was sent before it answers.
+            .timeout_recv_response(Some(std::time::Duration::from_secs(300)))
+            .timeout_per_write(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("content-type", "application/octet-stream")
+            .header("content-length", slice.size.to_string())
+            .send(SendBody::from_reader(&mut body))
+            .map_err(friendly)
+            .and_then(Self::read)
+            .map_err(Trouble::Passing)?;
+        match status {
+            201 => match Asset::read(&answer) {
+                Some(asset) if asset.digest.is_some() && !asset.holds(slice) => {
+                    Err(Trouble::Passing(anyhow!("{name} arrived damaged")))
+                }
+                _ => Ok(()),
+            },
+            422 => Err(Trouble::Taken(refusal(status, &answer, "upload a file"))),
+            _ if passes(status, &answer) => Err(Trouble::Passing(refusal(status, &answer, "upload a file"))),
+            _ => Err(Trouble::Final(refusal(status, &answer, "upload a file"))),
         }
-        Err(last).with_context(|| format!("could not upload {name}"))
     }
 
-    /// A cut-off upload can leave an unfinished file with the same name.
-    fn drop_partial(&self, release: u64, name: &str) -> Result<()> {
-        let (_, assets) = self.get(&format!("/releases/{release}/assets?per_page=100"))?;
-        for asset in assets.as_array().into_iter().flatten() {
-            if asset["name"] == name
-                && let Some(id) = asset["id"].as_u64()
-            {
-                self.delete(&format!("/releases/assets/{id}"))?;
+    fn assets(&self, release: u64) -> Result<Vec<Asset>> {
+        let mut all = Vec::new();
+        for page in 1..=20 {
+            let (status, answer) = self.get(&format!("/releases/{release}/assets?per_page=100&page={page}"))?;
+            if status != 200 {
+                return Err(refusal(status, &answer, "look at the release"));
+            }
+            let list = answer.as_array().map(Vec::as_slice).unwrap_or_default();
+            all.extend(list.iter().filter_map(Asset::read));
+            if list.len() < 100 {
+                break;
             }
         }
-        Ok(())
+        Ok(all)
+    }
+
+    fn drop_asset(&self, id: u64) -> Result<()> {
+        match self.delete(&format!("/releases/assets/{id}"))? {
+            200..=299 | 404 => Ok(()),
+            status => bail!("GitHub would not remove an unfinished file ({status})"),
+        }
+    }
+
+    /// The unpublished release that an earlier try left for this version.
+    fn find_draft(&self, tag: &str) -> Result<Option<u64>> {
+        let (status, answer) = self.get("/releases?per_page=100")?;
+        if status != 200 {
+            return Err(refusal(status, &answer, "look at your releases"));
+        }
+        let mut list = answer.as_array().into_iter().flatten();
+        Ok(list.find(|r| r["draft"] == true && r["tag_name"] == tag).and_then(|r| r["id"].as_u64()))
     }
 
     fn catalog(&self) -> Result<(Catalog, Option<String>)> {
@@ -811,6 +961,62 @@ pub fn check_draft(draft: &Draft) -> Result<()> {
     Ok(())
 }
 
+/// A game that is packed and may be partly uploaded. Kept on disk until it is
+/// published, so the upload can go on after Stratos or the PC was closed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Unfinished {
+    pub draft: Draft,
+    engine: String,
+    exe: String,
+    installed_size: u64,
+    archive_size: u64,
+}
+
+const UNFINISHED: &str = "unfinished.json";
+
+fn work_folder(paths: &Paths, id: &str) -> PathBuf {
+    paths.work().join(id)
+}
+
+/// Uploads that stopped half way.
+pub fn unfinished(paths: &Paths) -> Vec<Unfinished> {
+    let folders = fs::read_dir(paths.work()).into_iter().flatten().flatten();
+    folders.filter_map(|f| read_unfinished(&f.path())).collect()
+}
+
+fn read_unfinished(folder: &Path) -> Option<Unfinished> {
+    let job: Unfinished = serde_json::from_slice(&fs::read(folder.join(UNFINISHED)).ok()?).ok()?;
+    let size = fs::metadata(folder.join("game.zip")).ok()?.len();
+    let named = folder.file_name().and_then(|n| n.to_str()) == Some(&job.draft.id);
+    (named && valid_id(&job.draft.id) && size == job.archive_size).then_some(job)
+}
+
+/// Clears folders of exports that were cut short, which can be very large.
+/// Packed games that can still be sent stay.
+pub fn tidy(paths: &Paths) {
+    for folder in fs::read_dir(paths.work()).into_iter().flatten().flatten() {
+        if read_unfinished(&folder.path()).is_none() {
+            let _ = fs::remove_dir_all(folder.path());
+        }
+    }
+}
+
+/// Throws away the packed game, and what was uploaded of it.
+pub fn discard(job: &Unfinished, token: Option<&str>, paths: &Paths) -> Result<()> {
+    let _ = fs::remove_dir_all(work_folder(paths, &job.draft.id));
+    if let Some(token) = token {
+        let github = GitHub { token };
+        if let Some(release) = github.find_draft(&tag_of(&job.draft))? {
+            github.delete(&format!("/releases/{release}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn tag_of(draft: &Draft) -> String {
+    format!("{}-v{}", draft.id, draft.version)
+}
+
 pub fn publish(
     draft: &Draft,
     token: &str,
@@ -821,46 +1027,70 @@ pub fn publish(
 ) -> Result<(Game, u64)> {
     check_draft(draft)?;
     let source = inspect(&draft.source)?;
-    let github = GitHub { token };
-    let tag = format!("{}-v{}", draft.id, draft.version);
-
     // Everything that could stop the job is checked before the slow part.
-    check_token(token)?;
-    let (status, _) = github.get(&format!("/releases/tags/{tag}"))?;
-    if status == 200 {
-        bail!("{} {} is already published. Raise the version number", draft.name, draft.version);
-    }
+    let github = GitHub { token };
+    check_unpublished(draft, &github)?;
 
-    let work = paths.work().join(&draft.id);
+    let work = work_folder(paths, &draft.id);
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
-    let result = build_and_send(draft, &source, &github, &tag, godot, &work, progress, log);
-    let _ = fs::remove_dir_all(&work);
+    let result =
+        build(draft, &source, godot, &work, progress, log).and_then(|job| send(&job, &github, &work, progress, log));
+    tidy_work(&work, result.is_ok());
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_and_send(
+/// Goes on with an upload that stopped half way.
+pub fn resume(job: &Unfinished, token: &str, paths: &Paths, progress: &Progress, log: Log) -> Result<(Game, u64)> {
+    let github = GitHub { token };
+    check_unpublished(&job.draft, &github)?;
+    let work = work_folder(paths, &job.draft.id);
+    let job = read_unfinished(&work).context("the packed game is gone. Publish it again")?;
+    let result = send(&job, &github, &work, progress, log);
+    tidy_work(&work, result.is_ok());
+    result
+}
+
+fn check_unpublished(draft: &Draft, github: &GitHub) -> Result<()> {
+    check_token(github.token)?;
+    let (status, _) = github.get(&format!("/releases/tags/{}", tag_of(draft)))?;
+    if status == 200 {
+        let (catalog, _) = github.catalog()?;
+        // Public, but missing from the list, means that only the last step failed.
+        if catalog.games.iter().any(|g| g.id == draft.id && g.version == draft.version) {
+            bail!("{} {} is already published. Raise the version number", draft.name, draft.version);
+        }
+    }
+    Ok(())
+}
+
+/// The packed game stays when there is still something to send.
+fn tidy_work(work: &Path, done: bool) {
+    if done || read_unfinished(work).is_none() {
+        let _ = fs::remove_dir_all(work);
+    }
+}
+
+/// Exports and packs the game.
+fn build(
     draft: &Draft,
     source: &Source,
-    github: &GitHub,
-    tag: &str,
     godot: Option<&Path>,
     work: &Path,
     progress: &Progress,
     log: Log,
-) -> Result<(Game, u64)> {
+) -> Result<Unfinished> {
     // Looked at first, so a bad song or picture does not turn up after a long export.
-    let media = gather_media(draft, work)?;
+    gather_media(draft, work)?;
     let picture = draft.icon.as_deref().map(icon::open).transpose()?;
+    let exported = work.join("build");
     let (folder, exe) = match source {
         Source::Godot(project) => {
             let godot = godot.context("Godot was not found. Choose the Godot editor in Settings")?;
-            let folder = work.join("build");
-            fs::create_dir_all(&folder)?;
+            fs::create_dir_all(&exported)?;
             let exe = format!("{}.exe", draft.id);
-            export_godot(godot, &draft.source, project, &folder.join(&exe), progress, log)?;
-            (folder, exe)
+            export_godot(godot, &draft.source, project, &exported.join(&exe), progress, log)?;
+            (exported.clone(), exe)
         }
         Source::Build { programs, .. } => {
             let exe = if draft.exe.is_empty() { &programs[0] } else { &draft.exe };
@@ -882,44 +1112,96 @@ fn build_and_send(
     log("packing files".into());
     let archive = work.join("game.zip");
     let installed_size = pack(&folder, &archive, &swaps, progress)?;
-    let pieces = slices(&archive, PART_SIZE)?;
+    // Only the archive is needed from here on, and a game can fill a disk twice over.
+    let _ = fs::remove_dir_all(&exported);
+    for swap in &swaps {
+        let _ = fs::remove_file(&swap.file);
+    }
+    let job = Unfinished {
+        draft: draft.clone(),
+        engine: source.engine().to_owned(),
+        exe,
+        installed_size,
+        archive_size: fs::metadata(&archive)?.len(),
+    };
+    fs::write(work.join(UNFINISHED), serde_json::to_vec_pretty(&job)?)?;
+    Ok(job)
+}
+
+fn piece_size(total: u64) -> u64 {
+    PIECE.max(total.div_ceil(MOST_PIECES))
+}
+
+fn send(job: &Unfinished, github: &GitHub, work: &Path, progress: &Progress, log: Log) -> Result<(Game, u64)> {
+    let draft = &job.draft;
+    let tag = tag_of(draft);
+    let archive = work.join("game.zip");
+    let media = gather_media(draft, work)?;
+    let pieces = slices(&archive, piece_size(job.archive_size))?;
 
     progress.begin(
         Phase::Uploading,
         pieces.iter().map(|p| p.size).sum::<u64>() + media.iter().map(|m| m.size).sum::<u64>(),
     );
-    log(format!("uploading {}", crate::ui::size(progress.total.load(std::sync::atomic::Ordering::Relaxed))));
-    let (status, release) = github.send(
-        "POST",
-        "/releases",
-        &json!({
-            "tag_name": tag,
-            "target_commitish": BRANCH,
-            "name": format!("{} {}", draft.name, draft.version),
-            "body": draft.notes,
-            "draft": true,
-            // The launcher finds its own updates through "latest", so games never take that spot.
-            "make_latest": "false",
-        }),
-    )?;
-    if status != 201 {
-        return Err(refusal(status, &release, "create a release"));
-    }
-    let release = release["id"].as_u64().context("GitHub did not return a release")?;
-
-    let sent = (|| -> Result<(Vec<Part>, Page)> {
-        let mut parts = Vec::new();
-        for (index, piece) in pieces.iter().enumerate() {
-            let name = if pieces.len() == 1 {
-                format!("{}-{}.zip", draft.id, draft.version)
-            } else {
-                format!("{}-{}.zip.{:03}", draft.id, draft.version, index + 1)
-            };
-            github.upload(release, &name, &archive, piece, progress)?;
-            parts.push(Part { url: asset_url(tag, &name), size: piece.size, sha256: piece.sha256.clone() });
+    let (public, found) = github.get(&format!("/releases/tags/{tag}"))?;
+    let earlier = if public == 200 { found["id"].as_u64() } else { github.find_draft(&tag)? };
+    let release = match earlier {
+        Some(release) => {
+            log("going on with the earlier upload".into());
+            release
         }
-        let page = send_media(github, release, tag, &media, draft, progress)?;
-        progress.check()?;
+        None => {
+            let (status, release) = github.send(
+                "POST",
+                "/releases",
+                &json!({
+                    "tag_name": tag,
+                    "target_commitish": BRANCH,
+                    "name": format!("{} {}", draft.name, draft.version),
+                    "body": draft.notes,
+                    "draft": true,
+                    // The launcher finds its own updates through "latest", so games never take that spot.
+                    "make_latest": "false",
+                }),
+            )?;
+            if status != 201 {
+                return Err(refusal(status, &release, "create a release"));
+            }
+            release["id"].as_u64().context("GitHub did not return a release")?
+        }
+    };
+    log(format!("uploading {}", crate::ui::size(progress.total.load(std::sync::atomic::Ordering::Relaxed))));
+
+    let there = github.assets(release)?;
+    let mut parts = Vec::new();
+    for (index, piece) in pieces.iter().enumerate() {
+        let name = if pieces.len() == 1 {
+            format!("{}-{}.zip", draft.id, draft.version)
+        } else {
+            format!("{}-{}.zip.{:03}", draft.id, draft.version, index + 1)
+        };
+        github.upload_once(release, &name, &archive, piece, &there, progress)?;
+        parts.push(Part { url: asset_url(&tag, &name), size: piece.size, sha256: piece.sha256.clone() });
+    }
+    let (cover, songs) = send_media(github, release, &tag, &media, draft, progress)?;
+    progress.check()?;
+
+    if public != 200 {
+        // Leftovers from an earlier try with other pieces.
+        let wanted: Vec<&str> = parts
+            .iter()
+            .map(|p| p.url.as_str())
+            .chain(cover.as_deref())
+            .chain(songs.iter().flatten().map(|s| s.file.url.as_str()))
+            .filter_map(|url| url.rsplit('/').next())
+            .collect();
+        let now = github.assets(release)?;
+        for asset in now.iter().filter(|a| !wanted.contains(&a.name.as_str())) {
+            github.drop_asset(asset.id)?;
+        }
+        if let Some(name) = wanted.iter().find(|n| !now.iter().any(|a| a.complete && a.name == **n)) {
+            bail!("{name} did not arrive on GitHub");
+        }
         let (status, answer) = github.send(
             "PATCH",
             &format!("/releases/{release}"),
@@ -928,16 +1210,7 @@ fn build_and_send(
         if status != 200 {
             return Err(refusal(status, &answer, "make the release public"));
         }
-        Ok((parts, page))
-    })();
-    let (parts, (cover, songs)) = match sent {
-        Ok(sent) => sent,
-        Err(error) => {
-            // Leaves nothing behind, so the same version can be tried again.
-            let _ = github.delete(&format!("/releases/{release}"));
-            return Err(error);
-        }
-    };
+    }
 
     let game = Game {
         id: draft.id.clone(),
@@ -945,13 +1218,13 @@ fn build_and_send(
         version: draft.version.clone(),
         tagline: draft.tagline.trim().to_owned(),
         description: draft.description.trim().to_owned(),
-        engine: source.engine().to_owned(),
+        engine: job.engine.clone(),
         released: today(),
         notes: draft.notes.trim().to_owned(),
         cover,
         songs: songs.clone().unwrap_or_default(),
-        exe,
-        installed_size,
+        exe: job.exe.clone(),
+        installed_size: job.installed_size,
         parts,
     };
     game.validate()?;
@@ -1145,6 +1418,53 @@ mod tests {
         fs::write(&file, (0..2500u32).map(|i| i as u8).collect::<Vec<_>>()).unwrap();
         let cut = slices(&file, 1000).unwrap();
         assert_eq!(cut.iter().map(|s| (s.start, s.size)).collect::<Vec<_>>(), [(0, 1000), (1000, 1000), (2000, 500)]);
+    }
+
+    #[test]
+    fn huge_games_stay_within_what_a_release_can_hold() {
+        assert_eq!(piece_size(3_000_000_000), PIECE);
+        let huge = 400_000_000_000;
+        assert!(huge / piece_size(huge) <= MOST_PIECES);
+        assert!(piece_size(huge) < 2_000_000_000);
+    }
+
+    #[test]
+    fn only_an_identical_file_counts_as_uploaded() {
+        let slice = Slice { start: 0, size: 5, sha256: "ab".into() };
+        let asset = |state: &str, size: u64, digest: Value| {
+            Asset::read(&json!({"id": 1, "name": "x", "state": state, "size": size, "digest": digest})).unwrap()
+        };
+        assert!(asset("uploaded", 5, json!("sha256:ab")).holds(&slice));
+        assert!(!asset("starter", 5, json!("sha256:ab")).holds(&slice));
+        assert!(!asset("uploaded", 5, json!("sha256:cd")).holds(&slice));
+        assert!(!asset("uploaded", 5, Value::Null).holds(&slice));
+    }
+
+    #[test]
+    fn busy_servers_are_tried_again_and_refusals_are_not() {
+        assert!(passes(502, &Value::Null) && passes(429, &Value::Null));
+        assert!(passes(403, &json!({"message": "You have exceeded a secondary rate limit"})));
+        assert!(!passes(403, &json!({"message": "Resource not accessible"})) && !passes(401, &Value::Null));
+    }
+
+    #[test]
+    fn an_unfinished_upload_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().to_owned()).unwrap();
+        let draft = Draft { id: "demo".into(), version: "1.0".into(), ..Default::default() };
+        let job =
+            Unfinished { draft, engine: "Godot".into(), exe: "demo.exe".into(), installed_size: 9, archive_size: 4 };
+        let work = work_folder(&paths, "demo");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join(UNFINISHED), serde_json::to_vec(&job).unwrap()).unwrap();
+        fs::write(work.join("game.zip"), "zi").unwrap();
+        assert!(unfinished(&paths).is_empty(), "a half-written archive must not be sent");
+        fs::write(work.join("game.zip"), "zipp").unwrap();
+        assert_eq!(unfinished(&paths), [job]);
+        tidy_work(&work, false);
+        assert!(work.exists());
+        tidy_work(&work, true);
+        assert!(!work.exists());
     }
 
     #[test]

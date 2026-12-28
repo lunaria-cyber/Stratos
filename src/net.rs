@@ -110,12 +110,17 @@ pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     phase: AtomicU8,
+    /// The part of `done` that did not have to be sent. It says nothing about speed.
+    pub skipped: AtomicU64,
+    /// The connection is gone and is being tried again.
+    stalled: AtomicBool,
     cancel: AtomicBool,
 }
 
 impl Progress {
     pub fn begin(&self, phase: Phase, total: u64) {
         self.done.store(0, Ordering::Relaxed);
+        self.skipped.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
         self.phase.store(phase as u8, Ordering::Relaxed);
     }
@@ -132,6 +137,10 @@ impl Progress {
     pub fn add(&self, bytes: u64) {
         self.done.fetch_add(bytes, Ordering::Relaxed);
     }
+    pub fn skip(&self, bytes: u64) {
+        self.skipped.fetch_add(bytes, Ordering::Relaxed);
+        self.add(bytes);
+    }
     pub fn set(&self, bytes: u64) {
         self.done.store(bytes, Ordering::Relaxed);
     }
@@ -141,6 +150,12 @@ impl Progress {
             return 0.0;
         }
         (self.done.load(Ordering::Relaxed) as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+    pub fn stalled(&self) -> bool {
+        self.stalled.load(Ordering::Relaxed)
+    }
+    pub fn set_stalled(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::Relaxed);
     }
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);

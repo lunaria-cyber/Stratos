@@ -89,6 +89,7 @@ enum Event {
     Log(String),
     Published(Result<(Game, u64)>),
     Unpublished(String, Result<u64>),
+    Discarded(Result<()>),
     Token(String, bool, Result<String>),
     Picked(Pick, PathBuf),
     Godot(Vec<PathBuf>),
@@ -100,10 +101,55 @@ enum Event {
     Chosen(Vec<(PathBuf, Result<Option<Duration>>)>),
 }
 
+/// What the publish button does.
+#[derive(Clone, PartialEq)]
+pub enum Work {
+    Whole,
+    /// Leaves the game itself as it is.
+    Page,
+    Resume(Box<publish::Unfinished>),
+}
+
 struct Speed {
     at: Instant,
     done: u64,
     rate: f64,
+}
+
+impl Speed {
+    fn new() -> Self {
+        Self { at: Instant::now(), done: 0, rate: 0.0 }
+    }
+
+    fn measure(&mut self, progress: &Progress, every: f64, weight: f64) {
+        let elapsed = self.at.elapsed().as_secs_f64();
+        if elapsed < every {
+            return;
+        }
+        let done = progress.done.load(Relaxed).saturating_sub(progress.skipped.load(Relaxed));
+        // It goes back when a piece is sent again. That is not a speed.
+        if done >= self.done {
+            let now = (done - self.done) as f64 / elapsed;
+            self.rate = if self.rate == 0.0 { now } else { self.rate * (1.0 - weight) + now * weight };
+        }
+        self.at = Instant::now();
+        self.done = done;
+    }
+
+    fn text(&self, progress: &Progress) -> String {
+        let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
+        let mut text = format!("{} of {}", ui::size(done), ui::size(total));
+        if self.rate > 1000.0 {
+            let left = (total.saturating_sub(done) as f64 / self.rate).ceil() as u64;
+            let left = match left {
+                0..60 => format!("{left} s"),
+                60..5400 => format!("{} min", left.div_ceil(60)),
+                _ => format!("{:.1} hours", left as f64 / 3600.0),
+            };
+            text += &format!(" at {}/s, about {left} left", ui::size(self.rate as u64));
+        }
+        text
+    }
 }
 
 pub struct App {
@@ -135,8 +181,9 @@ pub struct App {
     pub publishing: Option<Arc<Progress>>,
     pub publish_error: Option<String>,
     pub confirm_unpublish: bool,
-    /// Only the page, cover and songs are being changed.
-    pub page_only: bool,
+    pub working_on: Work,
+    pub unfinished: Vec<publish::Unfinished>,
+    pub confirm_discard: bool,
     /// The song being tried out in the publish form.
     pub preview: Option<PathBuf>,
     pub song_lengths: HashMap<PathBuf, Duration>,
@@ -157,6 +204,7 @@ pub struct App {
     playlist: Vec<String>,
     unsaved: bool,
     speed: Speed,
+    upload_speed: Speed,
     games_checked: Instant,
     launcher_checked: Instant,
     /// A list has arrived since Stratos started.
@@ -175,6 +223,7 @@ impl App {
         let settings: Settings = config::load(&paths.settings());
         let library: Library = config::load(&paths.state());
         install::tidy(&settings.library(&paths));
+        publish::tidy(&paths);
         let catalog = catalog::cached(&paths);
         let (send, events) = channel();
         let music = Music::start(settings.volume);
@@ -204,7 +253,9 @@ impl App {
             publishing: None,
             publish_error: None,
             confirm_unpublish: false,
-            page_only: false,
+            working_on: Work::Whole,
+            unfinished: Vec::new(),
+            confirm_discard: false,
             preview: None,
             song_lengths: HashMap::new(),
             token: TokenState::None,
@@ -221,7 +272,8 @@ impl App {
             songs: HashMap::new(),
             playlist: Vec::new(),
             unsaved: false,
-            speed: Speed { at: Instant::now(), done: 0, rate: 0.0 },
+            speed: Speed::new(),
+            upload_speed: Speed::new(),
             games_checked: Instant::now(),
             launcher_checked: Instant::now(),
             catalog_fetched: false,
@@ -360,7 +412,7 @@ impl App {
                 format!("installing {} {}, {}", game.name, game.version, ui::size(game.download_size())),
             );
             let progress = Arc::new(Progress::default());
-            self.speed = Speed { at: Instant::now(), done: 0, rate: 0.0 };
+            self.speed = Speed::new();
             self.active = Some((id.clone(), progress.clone()));
             // Updates and repairs stay where the game already is.
             let library = self
@@ -460,27 +512,22 @@ impl App {
     }
 
     pub fn speed_text(&self, progress: &Progress) -> String {
-        let (done, total) = (progress.done.load(Relaxed), progress.total.load(Relaxed));
-        let mut text = format!("{} of {}", ui::size(done), ui::size(total));
-        if self.speed.rate > 1000.0 {
-            let left = (total.saturating_sub(done) as f64 / self.speed.rate).ceil() as u64;
-            let left = if left >= 60 { format!("{} min", left.div_ceil(60)) } else { format!("{left} s") };
-            text += &format!(" at {}/s, about {left} left", ui::size(self.speed.rate as u64));
-        }
-        text
+        self.speed.text(progress)
+    }
+
+    pub fn upload_text(&self, progress: &Progress) -> String {
+        self.upload_speed.text(progress)
     }
 
     fn measure_speed(&mut self) {
-        let Some((_, progress)) = &self.active else { return };
-        let elapsed = self.speed.at.elapsed().as_secs_f64();
-        if elapsed < 0.5 {
-            return;
+        if let Some((_, progress)) = &self.active {
+            self.speed.measure(progress, 0.5, 0.3);
         }
-        let done = progress.done.load(Relaxed);
-        let now = done.saturating_sub(self.speed.done) as f64 / elapsed;
-        self.speed.rate = if self.speed.rate == 0.0 { now } else { self.speed.rate * 0.7 + now * 0.3 };
-        self.speed.at = Instant::now();
-        self.speed.done = done;
+        if let Some(progress) = &self.publishing
+            && progress.phase() == Phase::Uploading
+        {
+            self.upload_speed.measure(progress, 1.0, 0.1);
+        }
     }
 
     // ------------------------------------------------------------ updates
@@ -547,6 +594,9 @@ impl App {
             self.save_settings();
         }
         self.start_developer();
+        if self.publishing.is_none() {
+            self.unfinished = publish::unfinished(&self.paths);
+        }
         self.go(View::Publish);
     }
 
@@ -609,8 +659,7 @@ impl App {
         self.source = Some(source);
     }
 
-    /// `page_only` leaves the game itself as it is.
-    pub fn publish(&mut self, page_only: bool) {
+    pub fn publish(&mut self, work: Work) {
         let Some(token) = desktop::load_token() else {
             self.token = TokenState::None;
             return;
@@ -618,7 +667,12 @@ impl App {
         let progress = Arc::new(Progress::default());
         self.publish_error = None;
         self.preview = None;
-        self.page_only = page_only;
+        self.confirm_discard = false;
+        self.upload_speed = Speed::new();
+        if let Work::Resume(job) = &work {
+            self.draft = job.draft.clone();
+        }
+        self.working_on = work.clone();
         self.publishing = Some(progress.clone());
         self.say(Level::Info, format!("publishing {} {}", self.draft.name, self.draft.version));
         let (draft, paths, godot) = (self.draft.clone(), self.paths.clone(), self.godot());
@@ -626,12 +680,21 @@ impl App {
             let log = |text: String| {
                 let _ = send.send(Event::Log(text));
             };
-            Event::Published(if page_only {
-                publish::save_page(&draft, &token, &paths, &progress, &log)
-            } else {
-                publish::publish(&draft, &token, godot.as_deref(), &paths, &progress, &log)
+            let _awake = desktop::Awake::new();
+            Event::Published(match &work {
+                Work::Whole => publish::publish(&draft, &token, godot.as_deref(), &paths, &progress, &log),
+                Work::Page => publish::save_page(&draft, &token, &paths, &progress, &log),
+                Work::Resume(job) => publish::resume(job, &token, &paths, &progress, &log),
             })
         });
+    }
+
+    /// Throws away an upload that stopped half way.
+    pub fn discard(&mut self, job: publish::Unfinished) {
+        self.confirm_discard = false;
+        self.unfinished.retain(|j| *j != job);
+        let (paths, token) = (self.paths.clone(), desktop::load_token());
+        self.spawn(move |_| Event::Discarded(publish::discard(&job, token.as_deref(), &paths)));
     }
 
     pub fn unpublish(&mut self) {
@@ -924,10 +987,11 @@ impl App {
             Event::Log(text) => self.say(Level::Info, text),
             Event::Published(result) => {
                 self.publishing = None;
+                self.unfinished = publish::unfinished(&self.paths);
                 match result {
                     Ok((game, updated)) => {
                         self.catalog.updated = updated;
-                        let what = if self.page_only {
+                        let what = if self.working_on == Work::Page {
                             format!("the page for {} is updated", game.name)
                         } else {
                             format!("{} {} is live", game.name, game.version)
@@ -960,6 +1024,8 @@ impl App {
                 self.select_first();
             }
             Event::Unpublished(id, Err(error)) => self.fail(&id, &error),
+            Event::Discarded(Ok(())) => self.say(Level::Info, "unfinished upload discarded"),
+            Event::Discarded(Err(error)) => self.fail("unfinished upload", &error),
             Event::Token(token, save, Ok(user)) => {
                 if save && let Err(error) = desktop::store_token(&token) {
                     self.token = TokenState::Bad(format!("{error:#}"));
@@ -1239,7 +1305,7 @@ impl eframe::App for App {
             self.close_warned = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.go(View::Publish);
-            self.say(Level::Bad, "still publishing. Cancel it first, or close again to leave anyway");
+            self.say(Level::Bad, "still publishing. Close again to leave, and continue the upload later");
         }
     }
 

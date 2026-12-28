@@ -37,7 +37,9 @@ Turn on **Show publishing tools** in Settings, then:
    - a finished **Windows build** from Unity, Unreal or anything else.
 3. Fill in the name, version and cover, add songs or your own `.exe` icon if you like, and publish.
 
-Stratos uploads the game as a release in this repository and adds it to [`catalog/catalog.json`](catalog/catalog.json). Launchers that are already open pick it up by themselves within a few minutes, and others see it when they start. To publish an update, do the same with a higher version number.
+Stratos uploads the game as a release in this repository and adds it to [`catalog/catalog.json`](catalog/catalog.json). Launchers that are already open pick it up by themselves within a few minutes, and others see it when they start. Big games are sent in pieces. If the connection drops, or you close Stratos, open **Publish** again and choose **Continue upload**.
+
+To publish an update, do the same with a higher version number.
 
 To change only the page, cover or songs of a game that is already out, keep the version as it is and choose **Save changes**. Nobody has to download the game again.
 
