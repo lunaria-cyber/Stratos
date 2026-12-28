@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": 1798424738,
+  "updated": 1798462546,
   "games": [
     {
       "id": "scp-blackglass",
@@ -11,6 +11,7 @@
       "engine": "Godot",
       "released": "2026-12-28",
       "cover": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/cover-f3613d39a89a.jpg",
+      "backdrop": "rain",
       "songs": [
         {
           "title": "For the Greater Good - Complex 79 OST",
