@@ -154,6 +154,10 @@ pub fn token(app: &mut App, ui: &mut Ui) {
         }
         TokenState::Bad(why) => {
             ui.label(RichText::new(why).font(text(15.0)).color(RED_INK));
+            if app.token_unchecked && button(ui, "Try the saved token again", Tone::Plain).clicked() {
+                app.check_saved_token();
+                return;
+            }
         }
         TokenState::None => {}
     }

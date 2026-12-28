@@ -17,6 +17,26 @@ pub enum Room {
     Office,
 }
 
+/// What a game can have behind its page. The place in the list is the number
+/// the shader knows it by.
+pub const BACKDROPS: [(&str, &str); 10] = [
+    ("cover", "Cover image"),
+    ("rain", "Cover in the rain"),
+    ("camera", "Security camera"),
+    ("corridor", "Corridor"),
+    ("flooded", "Flooded corridor"),
+    ("servers", "Server room"),
+    ("reactor", "Reactor"),
+    ("forest", "Night forest"),
+    ("embers", "Embers"),
+    ("space", "Deep space"),
+];
+
+/// A name from a newer Stratos falls back to the cover.
+pub fn backdrop(name: &str) -> usize {
+    BACKDROPS.iter().position(|(key, _)| *key == name).unwrap_or(0)
+}
+
 #[derive(Default)]
 pub struct Chamber {
     /// What is behind the doors right now. It only changes while they are shut.
@@ -91,7 +111,14 @@ impl Chamber {
         (lerp(left..=seam, shut), lerp(right..=seam, shut))
     }
 
-    pub fn paint(&self, painter: &Painter, rect: Rect, cover: Option<&TextureHandle>, progress: Option<f32>) {
+    pub fn paint(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        backdrop: usize,
+        cover: Option<&TextureHandle>,
+        progress: Option<f32>,
+    ) {
         let (left, right) = self.edges(rect.width());
         let seed = match &self.shown {
             Room::Game(id) => id.bytes().fold(3u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into())) % 97,
@@ -116,18 +143,37 @@ impl Chamber {
                 set("u_shake", &[shake]);
                 set("u_seed", &[seed as f32]);
                 set("u_office", &[office]);
-                let size = texture.map_or(Vec2::ZERO, |t| t.1);
-                set("u_cover_size", &[size.x, size.y]);
-                if let Some((texture, _)) = texture {
-                    unsafe {
-                        gl.active_texture(glow::TEXTURE0);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    }
-                }
+                set("u_room", &[backdrop as f32]);
+                set("u_sample", &[0.0]);
+                set_cover(gl, set, texture);
             });
         });
         // Shows through only where the graphics driver cannot run the scene.
         painter.rect_filled(rect, 0.0, STEEL);
+        painter.add(PaintCallback { rect, callback: Arc::new(callback) });
+    }
+
+    /// A small moving picture of one background.
+    pub fn paint_sample(&self, painter: &Painter, rect: Rect, backdrop: usize, cover: Option<&TextureHandle>) {
+        // Far enough in for the slow things to have started.
+        let time = (self.time % 3600.0) as f32 + 4.0;
+        let cover = cover.map(|c| (c.id(), c.size_vec2()));
+        let callback = CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            let Some(programs) = programs(gl) else { return };
+            let texture = cover.and_then(|(id, size)| painter.texture(id).map(|t| (t, size)));
+            programs.draw(gl, programs.scene, &info, |set| {
+                set("u_time", &[time]);
+                set("u_mouse", &[0.0, 0.0]);
+                for name in ["u_alarm", "u_zoom", "u_shake", "u_office"] {
+                    set(name, &[0.0]);
+                }
+                set("u_seed", &[5.0]);
+                set("u_room", &[backdrop as f32]);
+                set("u_sample", &[1.0]);
+                set_cover(gl, set, texture);
+            });
+        });
         painter.add(PaintCallback { rect, callback: Arc::new(callback) });
     }
 
@@ -142,6 +188,17 @@ impl Chamber {
             });
         });
         painter.add(PaintCallback { rect, callback: Arc::new(callback) });
+    }
+}
+
+fn set_cover(gl: &glow::Context, set: &dyn Fn(&str, &[f32]), texture: Option<(glow::Texture, Vec2)>) {
+    let size = texture.map_or(Vec2::ZERO, |t| t.1);
+    set("u_cover_size", &[size.x, size.y]);
+    if let Some((texture, _)) = texture {
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        }
     }
 }
 
@@ -245,4 +302,21 @@ pub fn mark(painter: &Painter, rect: Rect, light: f32) {
         ],
         eframe::egui::Stroke::new(width, red),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_background_has_its_own_number_in_the_shader() {
+        let shader = include_str!("scene.glsl");
+        for (index, (key, _)) in BACKDROPS.iter().enumerate() {
+            assert_eq!(backdrop(key), index);
+            // The corridor is what is left when nothing else fits.
+            assert!(*key == "corridor" || shader.contains(&format!("room == {index}")), "{key}");
+        }
+        assert_eq!(backdrop(""), 0);
+        assert_eq!(backdrop("from-the-future"), 0);
+    }
 }

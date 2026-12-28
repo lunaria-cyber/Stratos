@@ -91,6 +91,7 @@ fn music_chip(app: &mut App, ui: &mut Ui, stage: Rect) {
     let words = match (&playing, on) {
         (_, false) => "Music off".to_owned(),
         (Some(title), _) => elide(ui, title, label(17.0), 230.0),
+        _ if app.no_sound() => "No sound device".to_owned(),
         (None, _) => "Loading music".to_owned(),
     };
     let galley = ui.painter().layout_no_wrap(words, label(17.0), Color32::PLACEHOLDER);
@@ -163,6 +164,9 @@ fn actions(app: &mut App, ui: &mut Ui, game: &Game, state: &GameState) {
                     let (what, more) = match progress.phase() {
                         Phase::Unpacking => ("Unpacking", String::new()),
                         Phase::Waiting => ("Starting", String::new()),
+                        _ if progress.stalled() => {
+                            ("Connection dropped", "Trying again, and going on from where it stopped".into())
+                        }
                         _ => ("Downloading", app.speed_text(progress)),
                     };
                     ui.label(RichText::new(what).font(label(19.0)).color(RED_INK));

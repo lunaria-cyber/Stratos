@@ -124,6 +124,9 @@ pub struct PlayRecord {
 #[serde(default)]
 pub struct Library {
     pub installed: BTreeMap<String, Installed>,
+    /// Installs that were asked for and are not finished, so they go on after
+    /// Stratos was closed.
+    pub wanted: Vec<String>,
     /// Kept after a game is removed, so reinstalling does not reset playtime.
     pub played: BTreeMap<String, PlayRecord>,
 }

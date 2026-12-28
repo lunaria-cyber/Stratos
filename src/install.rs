@@ -5,21 +5,26 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use zip::ZipArchive;
 
 use crate::catalog::{Game, valid_id, valid_relative};
 use crate::config::{Installed, Paths};
+use crate::desktop;
 use crate::net::{self, Phase, Progress};
+use crate::ui::size;
 
 /// Dropped into every folder Stratos creates. Nothing without it is ever deleted.
 const MARKER: &str = ".stratos";
+/// Left free, so that installing a game does not fill the disk to the brim.
+const SPARE: u64 = 200_000_000;
 
 pub fn install(game: &Game, library: &Path, paths: &Paths, progress: &Progress) -> Result<Installed> {
     game.validate()?;
     fs::create_dir_all(library).with_context(|| format!("could not create {}", library.display()))?;
 
-    let archive = paths.downloads().join(format!("{}-{}.zip", game.id, game.version));
+    let archive = paths.downloads().join(archive_name(game));
+    check_space(game, library, &archive)?;
     net::download(&game.parts, &archive, progress)?;
 
     let staging = library.join(format!(".new-{}", game.id));
@@ -33,10 +38,8 @@ pub fn install(game: &Game, library: &Path, paths: &Paths, progress: &Progress) 
     let size = match unpacked {
         Ok(size) => size,
         Err(error) => {
+            // The download itself is sound, so it stays for the next try.
             let _ = remove_ours(&staging);
-            if !progress.cancelled() {
-                let _ = fs::remove_file(&archive);
-            }
             return Err(error);
         }
     };
@@ -46,6 +49,34 @@ pub fn install(game: &Game, library: &Path, paths: &Paths, progress: &Progress) 
     let _ = fs::remove_file(&archive);
 
     Ok(Installed { name: game.name.clone(), version: game.version.clone(), dir, exe: game.exe.clone(), size })
+}
+
+pub fn archive_name(game: &Game) -> String {
+    format!("{}-{}.zip", game.id, game.version)
+}
+
+/// Says so up front when the game cannot fit, instead of an hour into the download.
+fn check_space(game: &Game, library: &Path, archive: &Path) -> Result<()> {
+    let have = fs::metadata(archive).map_or(0, |m| m.len());
+    let download = game.download_size().saturating_sub(have);
+    let short = |needed: u64, at: &Path| -> Result<()> {
+        match desktop::free_space(at) {
+            Some(free) if free < needed + SPARE => bail!(
+                "there is not enough space. It needs {} free on {}, and there is {}",
+                size(needed + SPARE),
+                desktop::disk_name(at),
+                size(free)
+            ),
+            _ => Ok(()),
+        }
+    };
+    let downloads = archive.parent().unwrap_or(archive);
+    if desktop::disk_name(downloads) == desktop::disk_name(library) {
+        short(download + game.installed_size, library)
+    } else {
+        short(download, downloads)?;
+        short(game.installed_size, library)
+    }
 }
 
 /// Puts the new folder in place of the old one, and puts the old one back if
@@ -149,7 +180,7 @@ pub fn uninstall(id: &str, installed: &Installed) -> Result<()> {
         return Ok(());
     }
     // Renaming first fails cleanly while the game is running, before anything is deleted.
-    let old = installed.dir.with_file_name(format!(".old-{id}"));
+    let old = installed.dir.with_file_name(format!(".gone-{id}"));
     remove_ours(&old)?;
     if !installed.dir.join(MARKER).is_file() {
         bail!("{} was not made by Stratos, so it was left alone", installed.dir.display());
@@ -160,8 +191,10 @@ pub fn uninstall(id: &str, installed: &Installed) -> Result<()> {
 
 /// Clears folders left behind by an update that was cut short. If the machine
 /// went down between the two renames, the previous version is put back.
-pub fn tidy(library: &Path) {
-    let Ok(entries) = fs::read_dir(library) else { return };
+/// Returns the games whose removal was cut short, which is finished here.
+pub fn tidy(library: &Path) -> Vec<String> {
+    let mut gone = Vec::new();
+    let Ok(entries) = fs::read_dir(library) else { return gone };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(id) = name.strip_prefix(".old-") {
@@ -171,10 +204,16 @@ pub fn tidy(library: &Path) {
             } else {
                 let _ = fs::rename(entry.path(), dir);
             }
+        } else if let Some(id) = name.strip_prefix(".gone-") {
+            let _ = remove_ours(&entry.path());
+            if !library.join(id).exists() {
+                gone.push(id.to_owned());
+            }
         } else if name.starts_with(".new-") {
             let _ = remove_ours(&entry.path());
         }
     }
+    gone
 }
 
 pub fn program(installed: &Installed) -> Result<PathBuf> {
@@ -190,10 +229,13 @@ pub fn program(installed: &Installed) -> Result<PathBuf> {
 
 pub fn launch(installed: &Installed) -> Result<Child> {
     let path = program(installed)?;
-    Command::new(&path)
-        .current_dir(path.parent().unwrap_or(&installed.dir))
-        .spawn()
-        .with_context(|| format!("Windows would not start {}", installed.exe))
+    Command::new(&path).current_dir(path.parent().unwrap_or(&installed.dir)).spawn().map_err(|error| {
+        match error.raw_os_error() {
+            // ERROR_ELEVATION_REQUIRED
+            Some(740) => anyhow!("it asks for administrator rights. Open its folder and start it from there"),
+            _ => anyhow!("Windows would not start {}: {error}", installed.exe),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -288,6 +330,27 @@ mod tests {
             Installed { name: "Demo".into(), version: "1".into(), dir: mine.clone(), exe: "demo.exe".into(), size: 0 };
         assert!(uninstall("demo", &fake).is_err());
         assert!(mine.join("thesis.txt").exists());
+    }
+
+    #[test]
+    fn a_game_that_cannot_fit_is_refused_before_downloading() {
+        let b = bench();
+        let mut huge = game("1.0", archive(&[("demo.exe", "one")]));
+        huge.installed_size = u64::MAX / 4;
+        if desktop::free_space(&b.paths.root).is_some() {
+            let error = install(&huge, &b.library, &b.paths, &Progress::default()).unwrap_err();
+            assert!(error.to_string().contains("not enough space"), "{error}");
+        }
+    }
+
+    #[test]
+    fn interrupted_removal_is_finished_and_not_undone() {
+        let b = bench();
+        let one = game("1.0", archive(&[("demo.exe", "one")]));
+        let installed = install(&one, &b.library, &b.paths, &Progress::default()).unwrap();
+        fs::rename(&installed.dir, b.library.join(".gone-demo")).unwrap();
+        assert_eq!(tidy(&b.library), ["demo"]);
+        assert_eq!(fs::read_dir(&b.library).unwrap().count(), 0);
     }
 
     #[test]

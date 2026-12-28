@@ -1,7 +1,7 @@
 //! The few things that need Windows itself: safe token storage, shortcuts,
 //! and bringing the running window forward.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -23,12 +23,17 @@ pub fn is_installed() -> bool {
     }
 }
 
+/// "C:" for a path on that disk.
+pub fn disk_name(path: &Path) -> String {
+    let first = path.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+    first.map_or_else(|| "this disk".into(), |n| if n == "/" { "this disk".into() } else { n.to_uppercase() })
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
     use anyhow::Context;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
     use windows::Win32::Foundation::ERROR_NOT_FOUND;
     use windows::Win32::Security::Credentials::*;
     use windows::Win32::System::Com::*;
@@ -115,6 +120,16 @@ mod imp {
         Ok(exe)
     }
 
+    /// Bytes this person can still use on the disk that holds `path`.
+    pub fn free_space(path: &Path) -> Option<u64> {
+        let folder = path.ancestors().find(|p| p.is_dir())?;
+        let mut free = 0;
+        let folder = HSTRING::from(folder.as_os_str());
+        unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(&folder, Some(&mut free), None, None) }
+            .ok()?;
+        Some(free)
+    }
+
     /// Keeps the PC from going to sleep by itself while this exists.
     pub struct Awake;
 
@@ -130,6 +145,31 @@ mod imp {
         fn drop(&mut self) {
             use windows::Win32::System::Power::{ES_CONTINUOUS, SetThreadExecutionState};
             unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        }
+    }
+
+    /// The Stratos window, so that a dialog opens in front of it and not behind.
+    pub struct Window(raw_window_handle::Win32WindowHandle);
+
+    impl raw_window_handle::HasWindowHandle for Window {
+        fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            // The window lives as long as the program does.
+            Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0.into()) })
+        }
+    }
+
+    impl raw_window_handle::HasDisplayHandle for Window {
+        fn display_handle(&self) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+            Ok(raw_window_handle::DisplayHandle::windows())
+        }
+    }
+
+    pub fn dialog() -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new();
+        let window = unsafe { FindWindowW(windows::core::w!("Window Class"), &HSTRING::from(WINDOW_TITLE)) };
+        match window.ok().and_then(|w| std::num::NonZeroIsize::new(w.0 as isize)) {
+            Some(handle) => dialog.set_parent(&Window(raw_window_handle::Win32WindowHandle::new(handle))),
+            None => dialog,
         }
     }
 
@@ -164,6 +204,12 @@ mod imp {
         pub fn new() -> Self {
             Self
         }
+    }
+    pub fn free_space(_: &Path) -> Option<u64> {
+        None
+    }
+    pub fn dialog() -> rfd::FileDialog {
+        rfd::FileDialog::new()
     }
     pub fn focus_running() {}
 }

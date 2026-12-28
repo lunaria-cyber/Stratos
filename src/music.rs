@@ -30,6 +30,8 @@ enum Command {
 struct Shared {
     song: AtomicUsize,
     playing: AtomicBool,
+    /// There is nothing to play it on.
+    mute: AtomicBool,
 }
 
 pub struct Music {
@@ -70,6 +72,11 @@ impl Music {
             self.volume = volume;
             let _ = self.send.send(Command::Volume(volume));
         }
+    }
+
+    /// This PC has no working sound device.
+    pub fn mute(&self) -> bool {
+        self.shared.mute.load(Relaxed)
     }
 
     /// Which song of the list is playing.
@@ -215,6 +222,7 @@ impl Deck {
             }
             self.output = open_output().ok();
             self.retry = self.output.is_none().then(Instant::now);
+            self.shared.mute.store(self.output.is_none(), Relaxed);
         }
         let (Some(output), Some((_, songs))) = (&self.output, &self.loaded) else {
             self.shared.playing.store(false, Relaxed);

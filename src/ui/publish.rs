@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, vec2};
 
+use super::chamber;
 use super::theme::*;
 use super::{Tone, body, button, caption, fill, heading, hint, picture, tabs};
 use crate::app::{App, Pick, TokenState, Work};
@@ -25,7 +26,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         if let Some(why) = &app.publish_error {
             Frame::new().fill(BLACK).stroke(Stroke::new(1.0, RED)).inner_margin(14).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Not published yet").font(bold(16.0)).color(RED_INK));
+                ui.label(
+                    RichText::new(if app.working_on == Work::Page { "Changes not saved" } else { "Not published yet" })
+                        .font(bold(16.0))
+                        .color(RED_INK),
+                );
                 body(ui, why);
             });
             ui.add_space(14.0);
@@ -38,30 +43,31 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 /// Offers to go on with uploads that stopped half way.
 fn unfinished(app: &mut App, ui: &mut Ui) {
     for job in app.unfinished.clone() {
+        let sure = app.confirm_discard.as_ref() == Some(&job.draft.id);
         Frame::new().fill(BLACK).stroke(Stroke::new(1.0, BONE)).inner_margin(16).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let title = format!("{} {} is not finished uploading", job.draft.name, job.draft.version);
             ui.label(RichText::new(title).font(bold(17.0)).color(BONE));
-            if app.confirm_discard {
+            if sure {
                 body(ui, "Throw away the packed game and everything uploaded so far?");
             } else {
                 body(ui, "What is already on GitHub is kept. Continue to send only the rest.");
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if app.confirm_discard {
+                if sure {
                     if button(ui, "Throw it away", Tone::Danger).clicked() {
                         app.discard(job.clone());
                     }
                     if button(ui, "Keep it", Tone::Plain).clicked() {
-                        app.confirm_discard = false;
+                        app.confirm_discard = None;
                     }
                 } else {
                     if button(ui, "Continue upload", Tone::Primary).clicked() {
                         app.publish(Work::Resume(Box::new(job.clone())));
                     }
                     if button(ui, "Discard", Tone::Danger).clicked() {
-                        app.confirm_discard = true;
+                        app.confirm_discard = Some(job.draft.id.clone());
                     }
                 }
             });
@@ -247,6 +253,7 @@ fn form(app: &mut App, ui: &mut Ui) {
             .margin(Margin::symmetric(8, 6)),
     );
 
+    backdrops(app, ui);
     songs(app, ui);
 
     ui.add_space(14.0);
@@ -270,7 +277,7 @@ fn form(app: &mut App, ui: &mut Ui) {
         match &problem {
             Some(why) => hint(ui, &super::sentence(why)),
             None if page_only => {
-                hint(ui, "Changes the page, cover and songs. To send out a new build, raise the version.");
+                hint(ui, "Changes the page, cover, background and songs. To send out a new build, raise the version.");
             }
             None => hint(ui, "Everyone with Stratos will be able to install it."),
         }
@@ -338,6 +345,58 @@ fn icon(app: &mut App, ui: &mut Ui) {
             );
         });
     });
+}
+
+/// Every background as a small moving picture, to choose one from.
+fn backdrops(app: &mut App, ui: &mut Ui) {
+    caption(ui, "Background");
+    hint(ui, "What players see behind the game's page, once the doors open.");
+    let live = app.catalog.games.iter().find(|g| g.id == app.draft.id);
+    let live_cover = live.and_then(|g| g.cover.clone());
+    let now = app.draft.backdrop.clone().or_else(|| live.map(|g| g.backdrop.clone())).unwrap_or_default();
+    let now = chamber::backdrop(&now);
+    let cover = match app.draft.cover.clone() {
+        Some(path) => app.cover(&format!("file:{}", path.display())),
+        None => live_cover.and_then(|url| app.cover(&url)),
+    };
+    let across = 5;
+    let gap = 12.0;
+    let width = ((ui.available_width() - gap * (across - 1) as f32) / across as f32).floor();
+    let picture = vec2(width, (width * 0.5625).round());
+    ui.add_space(4.0);
+    for (row, some) in chamber::BACKDROPS.chunks(across).enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (column, (key, name)) in some.iter().enumerate() {
+                let index = row * across + column;
+                let (rect, response) = ui.allocate_exact_size(picture + vec2(0.0, 26.0), Sense::click());
+                let chosen = index == now;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), chosen, *name)
+                });
+                let frame = egui::Rect::from_min_size(rect.min, picture);
+                let painter = ui.painter();
+                painter.rect_filled(frame, 0.0, BLACK);
+                if ui.is_rect_visible(frame) {
+                    app.chamber.paint_sample(painter, frame, index, cover.as_ref());
+                }
+                let hot = response.hovered() || response.has_focus();
+                let edge = match (chosen, hot) {
+                    (true, _) => Stroke::new(3.0, RED),
+                    (_, true) => Stroke::new(1.0, BONE),
+                    _ => Stroke::new(1.0, EDGE),
+                };
+                painter.add(Shape::rect_stroke(frame, 0.0, edge, StrokeKind::Inside));
+                let at = frame.left_bottom() + vec2(0.0, 13.0);
+                let (font, color) = if chosen { (bold(14.5), BONE) } else { (text(14.5), ASH) };
+                painter.text(at, egui::Align2::LEFT_CENTER, *name, font, if hot { BONE } else { color });
+                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    app.draft.backdrop = Some((*key).to_owned());
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
 }
 
 fn songs(app: &mut App, ui: &mut Ui) {

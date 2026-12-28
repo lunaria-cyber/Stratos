@@ -42,6 +42,8 @@ pub struct Draft {
     pub description: String,
     pub notes: String,
     pub cover: Option<PathBuf>,
+    /// `None` leaves the background that is already published alone.
+    pub backdrop: Option<String>,
     /// Replaces the icon of the game's program.
     pub icon: Option<PathBuf>,
     /// `None` leaves the songs that are already published alone.
@@ -607,14 +609,6 @@ fn asset_url(tag: &str, name: &str) -> String {
     format!("{}/{REPO}/releases/download/{tag}/{name}", endpoints().web)
 }
 
-/// How often a piece is tried before giving up. With the waits in between,
-/// the connection can be gone for about half an hour.
-const PATIENCE: u64 = 35;
-
-fn wait_before(attempt: u64) -> u64 {
-    if cfg!(any(test, feature = "test-endpoints")) { 1 } else { (attempt * 5).min(60) }
-}
-
 enum Trouble {
     /// Worth another try.
     Passing(anyhow::Error),
@@ -769,10 +763,10 @@ impl GitHub<'_> {
                     attempt += 1;
                     progress.set_stalled(true);
                     progress.set(before);
-                    if attempt >= PATIENCE {
+                    if attempt >= net::PATIENCE {
                         return Err(error).context("the connection kept dropping");
                     }
-                    for _ in 0..wait_before(attempt) * 10 {
+                    for _ in 0..net::pause(attempt) * 10 {
                         progress.check()?;
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
@@ -1222,6 +1216,7 @@ fn send(job: &Unfinished, github: &GitHub, work: &Path, progress: &Progress, log
         released: today(),
         notes: draft.notes.trim().to_owned(),
         cover,
+        backdrop: draft.backdrop.clone().unwrap_or_default(),
         songs: songs.clone().unwrap_or_default(),
         exe: job.exe.clone(),
         installed_size: job.installed_size,
@@ -1231,18 +1226,21 @@ fn send(job: &Unfinished, github: &GitHub, work: &Path, progress: &Progress, log
     log("updating the game list".into());
     let updated = github
         .edit_catalog(&format!("Publish {} {}", game.name, game.version), &|catalog| {
-            put(catalog, &game, songs.is_some())
+            put(catalog, &game, songs.is_some(), draft.backdrop.is_some())
         })
         .context("the files are uploaded, but the game list could not be changed")?;
     Ok((game, updated))
 }
 
-fn put(catalog: &mut Catalog, game: &Game, new_songs: bool) {
+fn put(catalog: &mut Catalog, game: &Game, new_songs: bool, new_backdrop: bool) {
     match catalog.games.iter_mut().find(|g| g.id == game.id) {
         Some(existing) => {
             let mut game = game.clone();
             // An update without a new cover keeps the old one.
             game.cover = game.cover.or_else(|| existing.cover.clone());
+            if !new_backdrop {
+                game.backdrop.clone_from(&existing.backdrop);
+            }
             if !new_songs {
                 game.songs.clone_from(&existing.songs);
             }
@@ -1291,6 +1289,9 @@ pub fn save_page(draft: &Draft, token: &str, paths: &Paths, progress: &Progress,
             if cover.is_some() {
                 game.cover.clone_from(&cover);
             }
+            if let Some(backdrop) = &draft.backdrop {
+                game.backdrop.clone_from(backdrop);
+            }
             if let Some(songs) = &songs {
                 game.songs.clone_from(songs);
             }
@@ -1331,23 +1332,50 @@ pub fn civil(days: u64) -> (u64, u64, u64) {
     (yoe + era * 400 + u64::from(month <= 2), month, day)
 }
 
+/// Name, version and description as the folder gives them.
+fn words(source: &Source) -> (String, String, String) {
+    match source {
+        Source::Godot(p) => (p.name.clone(), p.version.clone(), p.description.clone()),
+        Source::Build { programs, .. } => {
+            let name = programs.first().and_then(|p| Path::new(p).file_stem()?.to_str()).unwrap_or_default();
+            (name.to_owned(), String::new(), String::new())
+        }
+    }
+}
+
+/// `1.10.2` as numbers, for telling which of two versions is further along.
+fn numbers(version: &str) -> Vec<u64> {
+    version.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect()
+}
+
+/// Takes back what a folder filled in, for when it was the wrong folder.
+pub fn unfill(draft: &mut Draft, source: &Source) {
+    let (name, version, description) = words(source);
+    if draft.name == name {
+        if draft.id == catalog::slug(&name) {
+            draft.id.clear();
+        }
+        draft.name.clear();
+    }
+    if draft.version == version || draft.version == "1.0.0" {
+        draft.version.clear();
+    }
+    if draft.description == description {
+        draft.description.clear();
+    }
+}
+
 /// Fills an empty form from what the folder says about itself.
 pub fn prefill(draft: &mut Draft, source: &Source) {
-    let (name, version, description) = match source {
-        Source::Godot(p) => (p.name.clone(), p.version.clone(), p.description.clone()),
-        Source::Build { programs, .. } => (
-            programs.first().map(|p| p.trim_end_matches(".exe").to_owned()).unwrap_or_default(),
-            String::new(),
-            String::new(),
-        ),
-    };
+    let (name, version, description) = words(source);
     if draft.name.is_empty() {
         draft.name = name;
     }
     if draft.id.is_empty() {
         draft.id = catalog::slug(&draft.name);
     }
-    if valid_version(&version) {
+    // The project's number counts, unless the form is already past it.
+    if valid_version(&version) && (draft.version.is_empty() || numbers(&version) > numbers(&draft.version)) {
         draft.version = version;
     } else if draft.version.is_empty() {
         draft.version = "1.0.0".into();
@@ -1360,6 +1388,33 @@ pub fn prefill(draft: &mut Draft, source: &Source) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_of(name: &str) -> Source {
+        Source::Build { engine: "", programs: vec![format!("{name}.exe")] }
+    }
+
+    #[test]
+    fn a_second_folder_replaces_what_the_first_one_filled_in() {
+        let mut draft = Draft::default();
+        prefill(&mut draft, &build_of("Wrong One"));
+        assert_eq!((draft.name.as_str(), draft.id.as_str()), ("Wrong One", "wrong-one"));
+        unfill(&mut draft, &build_of("Wrong One"));
+        prefill(&mut draft, &build_of("Right One"));
+        assert_eq!((draft.name.as_str(), draft.id.as_str()), ("Right One", "right-one"));
+        "My own name".clone_into(&mut draft.name);
+        unfill(&mut draft, &build_of("Right One"));
+        assert_eq!(draft.name, "My own name");
+    }
+
+    #[test]
+    fn a_saved_version_is_not_turned_back() {
+        let project = |version: &str| Source::Godot(GodotProject { version: version.into(), ..Default::default() });
+        let mut draft = Draft { version: "1.2.0".into(), ..Default::default() };
+        prefill(&mut draft, &project("1.0"));
+        assert_eq!(draft.version, "1.2.0");
+        prefill(&mut draft, &project("1.10.0"));
+        assert_eq!(draft.version, "1.10.0");
+    }
 
     #[test]
     fn reads_a_godot_project() {
@@ -1477,8 +1532,8 @@ mod tests {
             songs: vec![Song::default()],
             ..Default::default()
         };
-        put(&mut catalog, &one, true);
-        put(&mut catalog, &Game { id: "a".into(), version: "2".into(), ..Default::default() }, false);
+        put(&mut catalog, &one, true, true);
+        put(&mut catalog, &Game { id: "a".into(), version: "2".into(), ..Default::default() }, false, false);
         assert_eq!(catalog.games[0].songs.len(), 1);
         assert_eq!(catalog.games.len(), 1);
         assert_eq!(catalog.games[0].version, "2");

@@ -13,7 +13,7 @@ use crate::config::{self, Installed, Library, Paths, Settings};
 use crate::music::{self, Music};
 use crate::net::{Cancelled, Phase, Progress};
 use crate::publish::{self, Draft, Source};
-use crate::ui::chamber::{Chamber, Room};
+use crate::ui::chamber::{self, Chamber, Room};
 use crate::ui::notices::{Level, Notices};
 use crate::ui::theme::*;
 use crate::ui::{self, Tone};
@@ -24,6 +24,8 @@ use crate::{desktop, discord, install, net};
 /// version of itself.
 const GAMES_EVERY: Duration = Duration::from_secs(2 * 60);
 const LAUNCHER_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How long a game update that failed is left alone.
+const TRY_AGAIN: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum View {
@@ -63,6 +65,12 @@ pub enum SignIn {
     Failed(String),
 }
 
+enum CoverState {
+    Fetching,
+    Ready(TextureHandle),
+    Failed(Instant),
+}
+
 enum SongState {
     Fetching,
     Ready(PathBuf),
@@ -82,7 +90,8 @@ enum Event {
     Catalog(Result<(Catalog, Vec<String>)>),
     Installed(String, Result<Installed>),
     Removed(String, Result<()>),
-    Exited(String, u64),
+    /// Seconds it ran, and whether it ended in an error.
+    Exited(String, u64, bool),
     Update(Result<Option<Manifest>>),
     Updated(Manifest, Result<()>),
     Cover(String, Option<ColorImage>),
@@ -91,7 +100,8 @@ enum Event {
     Unpublished(String, Result<u64>),
     Discarded(Result<()>),
     Token(String, bool, Result<String>),
-    Picked(Pick, PathBuf),
+    /// Nothing when the person closed the dialog.
+    Picked(Pick, Option<PathBuf>),
     Godot(Vec<PathBuf>),
     InstalledToPc(Result<PathBuf>),
     SignedIn(Result<discord::Profile>),
@@ -168,7 +178,7 @@ pub struct App {
     pub file_open: bool,
     pub pass_open: bool,
     pub sign_in: SignIn,
-    chamber: Chamber,
+    pub chamber: Chamber,
     started: Instant,
     selected_at: Instant,
     view_at: Instant,
@@ -183,7 +193,8 @@ pub struct App {
     pub confirm_unpublish: bool,
     pub working_on: Work,
     pub unfinished: Vec<publish::Unfinished>,
-    pub confirm_discard: bool,
+    /// The game whose upload is about to be thrown away.
+    pub confirm_discard: Option<String>,
     /// The song being tried out in the publish form.
     pub preview: Option<PathBuf>,
     pub song_lengths: HashMap<PathBuf, Duration>,
@@ -193,11 +204,17 @@ pub struct App {
     godot_found: Option<PathBuf>,
     godot_looked: bool,
     token_looked: bool,
+    /// The saved token could not be checked, because there was no answer.
+    pub token_unchecked: bool,
+    /// A file dialog is open. One is enough.
+    picking: bool,
+    /// Updates that failed, by game and version, so they are not tried every two minutes.
+    gave_up: HashMap<String, (String, Instant)>,
 
     queue: VecDeque<String>,
     active: Option<(String, Arc<Progress>)>,
     running: HashMap<String, Instant>,
-    covers: HashMap<String, Option<TextureHandle>>,
+    covers: HashMap<String, CoverState>,
     music: Music,
     songs: HashMap<String, SongState>,
     /// Titles of what the player was given, in the same order.
@@ -221,8 +238,16 @@ impl App {
     pub fn new(ctx: &egui::Context, paths: Paths, program: Option<PathBuf>) -> Self {
         apply(ctx);
         let settings: Settings = config::load(&paths.settings());
-        let library: Library = config::load(&paths.state());
-        install::tidy(&settings.library(&paths));
+        let mut library: Library = config::load(&paths.state());
+        let mut folders = vec![settings.library(&paths)];
+        folders.extend(library.installed.values().filter_map(|i| i.dir.parent().map(PathBuf::from)));
+        folders.sort();
+        folders.dedup();
+        for folder in folders {
+            for id in install::tidy(&folder) {
+                library.installed.remove(&id);
+            }
+        }
         publish::tidy(&paths);
         let catalog = catalog::cached(&paths);
         let (send, events) = channel();
@@ -255,7 +280,7 @@ impl App {
             confirm_unpublish: false,
             working_on: Work::Whole,
             unfinished: Vec::new(),
-            confirm_discard: false,
+            confirm_discard: None,
             preview: None,
             song_lengths: HashMap::new(),
             token: TokenState::None,
@@ -264,6 +289,9 @@ impl App {
             godot_found: None,
             godot_looked: false,
             token_looked: false,
+            token_unchecked: false,
+            picking: false,
+            gave_up: HashMap::new(),
             queue: VecDeque::new(),
             active: None,
             running: HashMap::new(),
@@ -285,6 +313,13 @@ impl App {
             send,
             events,
         };
+        if let Some(program) = app.program.clone() {
+            std::thread::spawn(move || {
+                // The version before this one may still be on its way out.
+                std::thread::sleep(Duration::from_secs(3));
+                update::tidy(&program);
+            });
+        }
         app.say(Level::Info, format!("Stratos {} started", update::CURRENT));
         app.select_first();
         app.booting = !app.settings.reduce_motion;
@@ -397,7 +432,36 @@ impl App {
             GameState::Queued | GameState::Working(_) => self.say(Level::Info, format!("{name} is already on its way")),
             _ => {
                 self.queue.push_back(id.to_owned());
+                self.want(id);
                 self.pump();
+            }
+        }
+    }
+
+    /// Remembers an install until it is done, so it goes on after a restart.
+    fn want(&mut self, id: &str) {
+        if !self.library.wanted.iter().any(|w| w == id) {
+            self.library.wanted.push(id.to_owned());
+            self.save_library();
+        }
+    }
+
+    fn stop_wanting(&mut self, id: &str) {
+        if self.library.wanted.iter().any(|w| w == id) {
+            self.library.wanted.retain(|w| w != id);
+            self.save_library();
+        }
+    }
+
+    /// Goes on with what was being installed when Stratos was last closed.
+    fn go_on(&mut self) {
+        for id in self.library.wanted.clone() {
+            let offered = self.catalog.games.iter().find(|g| g.id == id).map(|g| g.version.clone());
+            let have = self.library.installed.get(&id).map(|i| i.version.clone());
+            if offered.is_none() || offered == have {
+                self.stop_wanting(&id);
+            } else if matches!(self.state_of(&id), GameState::Missing | GameState::Ready { .. }) {
+                self.install(&id);
             }
         }
     }
@@ -422,12 +486,21 @@ impl App {
                 .and_then(|i| i.dir.parent().map(PathBuf::from))
                 .unwrap_or_else(|| self.settings.library(&self.paths));
             let paths = self.paths.clone();
-            self.spawn(move |_| Event::Installed(id, install::install(&game, &library, &paths, &progress)));
+            self.spawn(move |_| {
+                let _awake = desktop::Awake::new();
+                Event::Installed(id, guarded(|| install::install(&game, &library, &paths, &progress)))
+            });
         }
     }
 
     pub fn cancel(&mut self, id: &str) {
+        if self.queue.iter().any(|q| q == id)
+            && let Some(game) = self.catalog.games.iter().find(|g| g.id == id)
+        {
+            self.gave_up.insert(id.to_owned(), (game.version.clone(), Instant::now()));
+        }
         self.queue.retain(|q| q != id);
+        self.stop_wanting(id);
         if let Some((active, progress)) = &self.active
             && active == id
         {
@@ -472,11 +545,11 @@ impl App {
                 let id = id.to_owned();
                 let started = Instant::now();
                 self.spawn(move |_| {
-                    let _ = child.wait();
+                    let failed = child.wait().is_ok_and(|status| !status.success());
                     if minimize {
                         desktop::focus_running();
                     }
-                    Event::Exited(id, started.elapsed().as_secs())
+                    Event::Exited(id, started.elapsed().as_secs(), failed)
                 });
             }
             Err(error) => self.fail(&installed.name, &error),
@@ -504,6 +577,9 @@ impl App {
             .games
             .iter()
             .filter(|g| matches!(self.state_of(&g.id), GameState::Ready { update: true }))
+            .filter(|g| {
+                by_hand || !self.gave_up.get(&g.id).is_some_and(|(v, at)| *v == g.version && at.elapsed() < TRY_AGAIN)
+            })
             .map(|g| g.id.clone())
             .collect();
         for id in ids {
@@ -572,6 +648,9 @@ impl App {
     }
 
     pub fn restart(&mut self, ctx: &egui::Context) {
+        if self.publishing.is_some() {
+            return self.say(Level::Bad, "the upload is still running. Restart when it is done");
+        }
         let Some(program) = &self.program else { return };
         match std::process::Command::new(program).arg("--restarted").spawn() {
             Ok(_) => {
@@ -596,6 +675,12 @@ impl App {
         self.start_developer();
         if self.publishing.is_none() {
             self.unfinished = publish::unfinished(&self.paths);
+        }
+        if self.publishing.is_none()
+            && self.draft == Draft::default()
+            && let Some(last) = self.settings.drafts.first().cloned()
+        {
+            self.edit_draft(last);
         }
         self.go(View::Publish);
     }
@@ -626,6 +711,14 @@ impl App {
         });
     }
 
+    /// Checks the saved token once more, after there was no connection.
+    pub fn check_saved_token(&mut self) {
+        if let Some(token) = desktop::load_token() {
+            self.token_unchecked = false;
+            self.verify_token(token, false);
+        }
+    }
+
     pub fn save_token(&mut self) {
         let token = std::mem::take(&mut self.token_input).trim().to_owned();
         self.verify_token(token, true);
@@ -651,6 +744,18 @@ impl App {
         }
     }
 
+    pub fn choose_source(&mut self, path: PathBuf) {
+        let published = self.settings.drafts.iter().any(|d| d.id == self.draft.id);
+        if let Some(Ok(old)) = &self.source
+            && !published
+        {
+            publish::unfill(&mut self.draft, old);
+        }
+        self.draft.exe.clear();
+        self.draft.source = path;
+        self.read_source();
+    }
+
     fn read_source(&mut self) {
         let source = publish::inspect(&self.draft.source).map_err(|e| ui::sentence(&format!("{e:#}")));
         if let Ok(source) = &source {
@@ -667,10 +772,12 @@ impl App {
         let progress = Arc::new(Progress::default());
         self.publish_error = None;
         self.preview = None;
-        self.confirm_discard = false;
+        self.confirm_discard = None;
         self.upload_speed = Speed::new();
+        self.close_warned = false;
         if let Work::Resume(job) = &work {
             self.draft = job.draft.clone();
+            self.source = Some(publish::inspect(&self.draft.source).map_err(|e| ui::sentence(&format!("{e:#}"))));
         }
         self.working_on = work.clone();
         self.publishing = Some(progress.clone());
@@ -681,17 +788,17 @@ impl App {
                 let _ = send.send(Event::Log(text));
             };
             let _awake = desktop::Awake::new();
-            Event::Published(match &work {
+            Event::Published(guarded(|| match &work {
                 Work::Whole => publish::publish(&draft, &token, godot.as_deref(), &paths, &progress, &log),
                 Work::Page => publish::save_page(&draft, &token, &paths, &progress, &log),
                 Work::Resume(job) => publish::resume(job, &token, &paths, &progress, &log),
-            })
+            }))
         });
     }
 
     /// Throws away an upload that stopped half way.
     pub fn discard(&mut self, job: publish::Unfinished) {
-        self.confirm_discard = false;
+        self.confirm_discard = None;
         self.unfinished.retain(|j| *j != job);
         let (paths, token) = (self.paths.clone(), desktop::load_token());
         self.spawn(move |_| Event::Discarded(publish::discard(&job, token.as_deref(), &paths)));
@@ -708,10 +815,13 @@ impl App {
     }
 
     pub fn pick(&mut self, what: Pick) {
+        if std::mem::replace(&mut self.picking, true) {
+            return;
+        }
         let send = self.send.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new();
+            let dialog = desktop::dialog();
             let chosen = match what {
                 Pick::Library => dialog.set_title("Where should games be installed?").pick_folder(),
                 Pick::Source => dialog.set_title("Choose the game's folder").pick_folder(),
@@ -725,10 +835,8 @@ impl App {
                     .add_filter("Images", &["png", "ico", "jpg", "jpeg", "webp"])
                     .pick_file(),
             };
-            if let Some(path) = chosen {
-                let _ = send.send(Event::Picked(what, path));
-                ctx.request_repaint();
-            }
+            let _ = send.send(Event::Picked(what, chosen));
+            ctx.request_repaint();
         });
     }
 
@@ -757,21 +865,27 @@ impl App {
     // ------------------------------------------------------------ music
 
     pub fn pick_songs(&mut self) {
+        if std::mem::replace(&mut self.picking, true) {
+            return;
+        }
         let send = self.send.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new().set_title("Choose songs").add_filter("Music", music::FORMATS);
-            if let Some(paths) = dialog.pick_files() {
-                let checked = paths.into_iter().map(|p| (p.clone(), music::examine(&p))).collect();
-                let _ = send.send(Event::Chosen(checked));
-                ctx.request_repaint();
-            }
+            let dialog = desktop::dialog().set_title("Choose songs").add_filter("Music", music::FORMATS);
+            let paths = dialog.pick_files().unwrap_or_default();
+            let checked = paths.into_iter().map(|p| (p.clone(), music::examine(&p))).collect();
+            let _ = send.send(Event::Chosen(checked));
+            ctx.request_repaint();
         });
     }
 
     /// The title of the song that can be heard right now.
     pub fn now_playing(&self) -> Option<&str> {
         self.music.now().and_then(|i| self.playlist.get(i)).map(String::as_str)
+    }
+
+    pub fn no_sound(&self) -> bool {
+        self.music.mute()
     }
 
     /// Decides on every frame what should be heard, and fetches it if needed.
@@ -840,13 +954,42 @@ impl App {
         }
     }
 
+    /// Clears downloads and covers that belong to nothing on the list any more.
+    fn tidy_files(&self) {
+        let archives: Vec<String> = self
+            .catalog
+            .games
+            .iter()
+            .filter(|g| self.library.installed.get(&g.id).is_none_or(|i| i.version != g.version))
+            .map(install::archive_name)
+            .collect();
+        let covers: Vec<String> =
+            self.catalog.games.iter().filter_map(|g| g.cover.as_deref()).map(cover_name).collect();
+        let busy = self.active.is_some() || matches!(self.update, UpdateState::Fetching(..));
+        let clear = |folder: PathBuf, end: &str, keep: &[String]| {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(end) && !keep.contains(&name) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        };
+        clear(self.paths.cache(), ".img", &covers);
+        if !busy {
+            clear(self.paths.downloads(), ".zip", &archives);
+        }
+    }
+
     // ------------------------------------------------------------ covers
 
     pub fn cover(&mut self, key: &str) -> Option<TextureHandle> {
-        if let Some(cover) = self.covers.get(key) {
-            return cover.clone();
+        match self.covers.get(key) {
+            Some(CoverState::Ready(cover)) => return Some(cover.clone()),
+            Some(CoverState::Fetching) => return None,
+            Some(CoverState::Failed(at)) if at.elapsed() < Duration::from_secs(60) => return None,
+            _ => {}
         }
-        self.covers.insert(key.to_owned(), None);
+        self.covers.insert(key.to_owned(), CoverState::Fetching);
         let key = key.to_owned();
         let cache = self.paths.cache();
         self.spawn(move |_| {
@@ -904,6 +1047,10 @@ impl App {
                 }
                 if changed || !self.catalog_fetched {
                     self.tidy_songs();
+                    self.tidy_files();
+                }
+                if self.token_unchecked {
+                    self.check_saved_token();
                 }
                 if changed || by_hand || !self.catalog_fetched {
                     let count = self.catalog.games.len();
@@ -914,6 +1061,7 @@ impl App {
                 }
                 self.catalog_fetched = true;
                 self.select_first();
+                self.go_on();
                 self.queue_updates(by_hand);
             }
             Event::Catalog(Err(error)) => {
@@ -931,10 +1079,16 @@ impl App {
                 match result {
                     Ok(installed) => {
                         self.say(Level::Good, format!("{} {} is ready to play", installed.name, installed.version));
+                        self.gave_up.remove(&id);
+                        self.library.wanted.retain(|w| *w != id);
                         self.library.installed.insert(id, installed);
                         self.save_library();
                     }
                     Err(error) => {
+                        self.stop_wanting(&id);
+                        if let Some(game) = self.catalog.games.iter().find(|g| g.id == id) {
+                            self.gave_up.insert(id.clone(), (game.version.clone(), Instant::now()));
+                        }
                         let name = self.catalog.games.iter().find(|g| g.id == id).map_or(id, |g| g.name.clone());
                         self.fail(&name, &error);
                     }
@@ -949,12 +1103,16 @@ impl App {
                 self.select_first();
             }
             Event::Removed(id, Err(error)) => self.fail(&id, &error),
-            Event::Exited(id, seconds) => {
+            Event::Exited(id, seconds, failed) => {
                 self.running.remove(&id);
                 let name = self.library.installed.get(&id).map_or(id.clone(), |i| i.name.clone());
                 self.library.played.entry(id).or_default().seconds += seconds;
                 self.save_library();
-                self.say(Level::Info, format!("{name} closed after {}", ui::playtime(seconds)));
+                if failed && seconds < 10 {
+                    self.say(Level::Bad, format!("{name} closed right away with an error"));
+                } else {
+                    self.say(Level::Info, format!("{name} closed after {}", ui::playtime(seconds)));
+                }
                 if self.settings.minimize_while_playing && self.running.is_empty() {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 }
@@ -981,8 +1139,11 @@ impl App {
                 self.update = UpdateState::Available(manifest);
             }
             Event::Cover(key, image) => {
-                let texture = image.map(|i| self.ctx.load_texture(&key, i, TextureOptions::LINEAR));
-                self.covers.insert(key, texture);
+                let state = match image {
+                    Some(image) => CoverState::Ready(self.ctx.load_texture(&key, image, TextureOptions::LINEAR)),
+                    None => CoverState::Failed(Instant::now()),
+                };
+                self.covers.insert(key, state);
             }
             Event::Log(text) => self.say(Level::Info, text),
             Event::Published(result) => {
@@ -1031,28 +1192,23 @@ impl App {
                     self.token = TokenState::Bad(format!("{error:#}"));
                     return;
                 }
+                self.token_unchecked = false;
                 self.token = TokenState::Good(user);
             }
-            Event::Token(_, _, Err(error)) => {
+            Event::Token(token, save, Err(error)) => {
+                if save {
+                    // Not lost, so it does not have to be copied from GitHub again.
+                    self.token_input = token;
+                } else {
+                    self.token_unchecked = true;
+                }
                 self.token = TokenState::Bad(ui::sentence(&format!("{error:#}")));
             }
-            Event::Picked(Pick::Library, path) => {
-                self.settings.library_dir = Some(path.join("Stratos Games"));
-                self.save_settings();
-            }
-            Event::Picked(Pick::Godot, path) => {
-                self.settings.godot_path = Some(path);
-                self.save_settings();
-            }
-            Event::Picked(Pick::Cover, path) => self.draft.cover = Some(path),
-            Event::Picked(Pick::Icon, path) => match crate::icon::open(&path) {
-                Ok(_) => self.draft.icon = Some(path),
-                Err(error) => self.fail("icon", &error),
-            },
-            Event::Picked(Pick::Source, path) => {
-                self.draft.exe.clear();
-                self.draft.source = path;
-                self.read_source();
+            Event::Picked(what, chosen) => {
+                self.picking = false;
+                if let Some(path) = chosen {
+                    self.picked(what, path);
+                }
             }
             Event::Godot(found) => {
                 self.godot_searching = false;
@@ -1069,6 +1225,10 @@ impl App {
                 self.songs.insert(sha, SongState::Failed(Instant::now()));
             }
             Event::Chosen(checked) => {
+                self.picking = false;
+                if checked.is_empty() {
+                    return;
+                }
                 let songs = self.draft.songs.get_or_insert_default();
                 let mut problems = Vec::new();
                 for (path, result) in checked {
@@ -1108,6 +1268,37 @@ impl App {
                     SignIn::Failed(ui::sentence(&format!("{error:#}")))
                 };
             }
+        }
+    }
+
+    fn picked(&mut self, what: Pick, path: PathBuf) {
+        match what {
+            Pick::Library => {
+                // Choosing the same folder again should not make one inside it.
+                let named = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Stratos Games"));
+                self.settings.library_dir = Some(if named { path } else { path.join("Stratos Games") });
+                self.save_settings();
+            }
+            Pick::Godot => {
+                self.settings.godot_path = Some(path);
+                self.save_settings();
+            }
+            Pick::Cover => match image::image_dimensions(&path) {
+                Ok(_) => {
+                    // It may be a new picture under an old name.
+                    self.covers.remove(&format!("file:{}", path.display()));
+                    self.draft.cover = Some(path);
+                }
+                Err(error) => self.say(Level::Bad, format!("cover: that picture could not be read: {error}")),
+            },
+            Pick::Icon => match crate::icon::open(&path) {
+                Ok(_) => {
+                    self.covers.remove(&format!("file:{}", path.display()));
+                    self.draft.icon = Some(path);
+                }
+                Err(error) => self.fail("icon", &error),
+            },
+            Pick::Source => self.choose_source(path),
         }
     }
 
@@ -1178,11 +1369,15 @@ impl App {
             .and_then(|id| self.catalog.games.iter().find(|g| &g.id == id))
             .and_then(|g| g.cover.clone())
             .and_then(|url| self.cover(&url));
+        let backdrop = shown
+            .as_ref()
+            .and_then(|id| self.catalog.games.iter().find(|g| &g.id == id))
+            .map_or(0, |g| chamber::backdrop(&g.backdrop));
         let progress = shown.and_then(|id| match self.state_of(&id) {
             GameState::Working(p) => Some(if p.phase() == Phase::Unpacking { 1.0 } else { p.fraction() }),
             _ => None,
         });
-        self.chamber.paint(ui.painter(), rect, cover.as_ref(), progress);
+        self.chamber.paint(ui.painter(), rect, backdrop, cover.as_ref(), progress);
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
@@ -1263,14 +1458,25 @@ fn fetch_song(song: &catalog::Song, folder: &std::path::Path) -> Option<PathBuf>
 }
 
 fn cached_cover(url: &str, cache: &std::path::Path) -> Option<Vec<u8>> {
-    use sha2::Digest;
-    let file = cache.join(format!("{}.img", &net::hex(&sha2::Sha256::digest(url.as_bytes()))[..24]));
+    let file = cache.join(cover_name(url));
     if let Ok(bytes) = std::fs::read(&file) {
         return Some(bytes);
     }
     let bytes = net::get_small(url, 16 << 20).ok()??;
     let _ = std::fs::write(file, &bytes);
     Some(bytes)
+}
+
+fn cover_name(url: &str) -> String {
+    use sha2::Digest;
+    format!("{}.img", &net::hex(&sha2::Sha256::digest(url.as_bytes()))[..24])
+}
+
+/// A bug inside a long job ends that job with a message. Without this the
+/// window would wait for it for ever.
+fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("something broke inside Stratos. The details are in crash.txt")))
 }
 
 impl eframe::App for App {

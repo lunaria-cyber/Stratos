@@ -177,6 +177,29 @@ impl std::fmt::Display for Cancelled {
 }
 impl std::error::Error for Cancelled {}
 
+/// Trying again cannot help: the file is gone, or this PC cannot store it.
+#[derive(Debug)]
+struct Hopeless(String);
+impl std::fmt::Display for Hopeless {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Hopeless {}
+
+fn cannot_store(error: std::io::Error) -> anyhow::Error {
+    Hopeless(format!("the download could not be saved: {error}")).into()
+}
+
+/// How often something is tried before giving up. With the waits in between,
+/// the connection can be gone for about half an hour.
+pub const PATIENCE: u64 = 35;
+
+/// Seconds to wait before the next try.
+pub fn pause(attempt: u64) -> u64 {
+    if cfg!(any(test, feature = "test-endpoints")) { 1 } else { (attempt * 5).min(60) }
+}
+
 /// Downloads every part, one after another, into a single file. Whatever is
 /// already in the file is checked and kept, so an interrupted download resumes.
 pub fn download(parts: &[Part], dest: &Path, progress: &Progress) -> Result<()> {
@@ -192,23 +215,33 @@ pub fn download(parts: &[Part], dest: &Path, progress: &Progress) -> Result<()> 
     let mut start = 0;
     for part in parts {
         let mut attempt = 0;
+        let mut best = 0;
         loop {
             progress.check()?;
-            match fetch_part(part, &mut file, start, progress) {
+            let error = match fetch_part(part, &mut file, start, progress) {
                 Ok(()) => break,
-                Err(error) if progress.cancelled() => return Err(error),
-                Err(_) if attempt < 4 => {
-                    attempt += 1;
-                    for _ in 0..(attempt * 10) {
-                        progress.check()?;
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-                Err(error) => return Err(error),
+                Err(error) if progress.cancelled() || error.is::<Hopeless>() => return Err(error),
+                Err(error) => error,
+            };
+            // Getting further counts as a fresh start, however often it drops.
+            let have = file.metadata()?.len();
+            if have > best {
+                best = have;
+                attempt = 0;
+            }
+            attempt += 1;
+            if attempt >= PATIENCE {
+                return Err(error);
+            }
+            progress.set_stalled(true);
+            for _ in 0..pause(attempt) * 10 {
+                progress.check()?;
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         start += part.size;
     }
+    progress.set_stalled(false);
     file.set_len(start)?;
     file.sync_all()?;
     Ok(())
@@ -233,6 +266,8 @@ fn fetch_part(part: &Part, file: &mut File, start: u64, progress: &Progress) -> 
         progress.set(start + have - left);
     }
 
+    // What was there already says nothing about the speed.
+    progress.skipped.store(start + have, Ordering::Relaxed);
     if have < part.size {
         let mut request = agent().get(&part.url).header("accept-encoding", "identity");
         if have > 0 {
@@ -249,12 +284,13 @@ fn fetch_part(part: &Part, file: &mut File, start: u64, progress: &Progress) -> 
                 file.set_len(start)?;
                 bail!("the download has to start again");
             }
-            404 => bail!("the download is missing from the server"),
+            404 | 410 => return Err(Hopeless("the download is missing from the server".into()).into()),
             code => bail!("the server answered {code}"),
         }
-        file.set_len(start + have)?;
+        file.set_len(start + have).map_err(cannot_store)?;
         file.seek(SeekFrom::Start(start + have))?;
         progress.set(start + have);
+        progress.set_stalled(false);
 
         let mut body = response.into_body().into_with_config().limit(u64::MAX).reader();
         while have < part.size {
@@ -264,7 +300,7 @@ fn fetch_part(part: &Part, file: &mut File, start: u64, progress: &Progress) -> 
             if got == 0 {
                 bail!("the connection dropped");
             }
-            file.write_all(&buffer[..got])?;
+            file.write_all(&buffer[..got]).map_err(cannot_store)?;
             hasher.update(&buffer[..got]);
             have += got as u64;
             progress.add(got as u64);
@@ -365,6 +401,17 @@ mod tests {
         std::fs::write(&dest, &a).unwrap();
         download(&[part(&server.url, "/a", &a)], &dest, &Progress::default()).unwrap();
         assert!(server.hits.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_file_is_reported_at_once() {
+        let server = testserver::serve(HashMap::new(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let parts = [part(&server.url, "/gone", b"x")];
+        let error = download(&parts, &dir.path().join("g.zip"), &Progress::default()).unwrap_err();
+        assert!(error.to_string().contains("missing"));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -48,6 +48,9 @@ pub struct Game {
     pub notes: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
+    /// What is seen behind the game's page. Empty means the cover.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backdrop: String,
     /// Played behind the game's page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub songs: Vec<Song>,
