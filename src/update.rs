@@ -46,7 +46,7 @@ pub fn apply(manifest: &Manifest, paths: &Paths, progress: &Progress) -> Result<
     // Rebuilt from the parsed version, because the text goes into a file name.
     let version = Version::parse(&manifest.version)?;
     let file = paths.downloads().join(format!("Stratos-{version}.exe"));
-    net::download(std::slice::from_ref(&manifest.file), &file, progress)?;
+    crate::fetch::download(std::slice::from_ref(&manifest.file), &file, progress)?;
     if cfg!(windows) && !looks_like_program(&file)? {
         let _ = fs::remove_file(&file);
         bail!("the update is not a Windows program");

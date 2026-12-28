@@ -1,7 +1,9 @@
 # Builds Stratos.exe and publishes it. Every running launcher finds the new
 # version through stratos.json on the newest release.
 #
-# Start it from the Actions tab with "Run workflow", or push a tag such as v1.2.0.
+# It runs by itself whenever a new version number in Cargo.toml reaches the main
+# branch. That begins after version 1.5.0 or later was released once by hand,
+# from the Actions tab with "Run workflow". The button keeps working afterwards.
 #
 # Stratos.exe is signed once these repository variables are set, and goes out
 # unsigned until then: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID,
@@ -16,8 +18,8 @@ on:
         required: false
         default: ""
   push:
-    # Game releases use tags like my-game-v1.0.0, so this pattern leaves them out.
-    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+    branches: [main]
+    paths: ["src/**", "assets/**", "build.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/release.yml"]
 
 permissions:
   contents: write
@@ -36,34 +38,47 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update stable --no-self-update
+        with:
+          fetch-depth: 0
 
       - name: Read the version
         id: version
         shell: bash
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $version"
-            exit 1
-          fi
-          if gh release view "v$version" >/dev/null 2>&1; then
+          # Game releases use tags like my-game-v1.0.0, so this pattern leaves them out.
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+          newest=$(printf '%s\n' "$released" | sort -V | tail -1)
+          if grep -qx "v$version" <<< "$released"; then
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              echo "::notice::Version $version is out already, so there is nothing to release"
+              exit 0
+            fi
             echo "::error::Version $version is already released. Raise the version in Cargo.toml first"
             exit 1
           fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$(printf '%s\n' "$newest" v1.5.0 | sort -V | head -1)" != v1.5.0 ]]; then
+            echo "::notice::Version $version is ready. Press Run workflow once, and later versions go out by themselves"
+            exit 0
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - run: cargo test --locked
-      - run: cargo build --release --locked
+      - if: steps.version.outputs.version
+        run: |
+          rustup update stable --no-self-update
+          cargo test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked
 
       - name: Collect
+        if: steps.version.outputs.version
         shell: bash
         run: |
           mkdir dist
           cp target/release/stratos.exe dist/Stratos.exe
 
       - name: Sign in to the signing service
-        if: vars.SIGNING_ACCOUNT != ''
+        if: steps.version.outputs.version && vars.SIGNING_ACCOUNT != ''
         uses: azure/login@v3
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -71,7 +86,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign
-        if: vars.SIGNING_ACCOUNT != ''
+        if: steps.version.outputs.version && vars.SIGNING_ACCOUNT != ''
         uses: azure/artifact-signing-action@v2
         with:
           endpoint: ${{ vars.SIGNING_ENDPOINT }}
@@ -84,7 +99,7 @@ jobs:
           timestamp-digest: SHA256
 
       - name: Check the signature
-        if: vars.SIGNING_ACCOUNT != ''
+        if: steps.version.outputs.version && vars.SIGNING_ACCOUNT != ''
         shell: pwsh
         run: |
           $signature = Get-AuthenticodeSignature dist/Stratos.exe
@@ -93,10 +108,13 @@ jobs:
 
       # The fingerprint is taken last, because signing changes the file.
       - name: Publish
+        if: steps.version.outputs.version
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # Without notes of its own, a version is described by its last change.
+          NOTES=${NOTES:-$(git log -1 --format=%s -- src Cargo.toml)}
           jq -n \
             --arg version "$VERSION" \
             --arg notes "$NOTES" \

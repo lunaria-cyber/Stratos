@@ -18,7 +18,7 @@ Stratos keeps itself and your games up to date. Both can be turned off in Settin
 
 - Installs, updates, repairs and removes games
 - Continues a download that was interrupted
-- Goes on with a download after a lost connection or a restart
+- Downloads over several connections, replaces the slow ones, and goes on after a lost connection or a restart
 - Checks every download before it is used, and keeps the old version if an update fails
 - Shows how big a game is before you install it
 - Plays a game's own music on its page. The volume and an off switch are in Settings
@@ -56,10 +56,9 @@ An update replaces everything in the game's folder. Keep save files in `user://`
 
 ## Release a new version of Stratos
 
-1. Raise `version` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and push.
-2. On GitHub, open **Actions > Release > Run workflow**.
+Raise `version` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and push to `main`. GitHub tests it, builds it and releases it, and open launchers update themselves. Pushes that keep the version are not released.
 
-It builds the launcher and publishes it. Running copies update themselves.
+This starts working after the first release from **Actions > Release > Run workflow**. That button also releases by hand at any time.
 
 ## Build it yourself
 

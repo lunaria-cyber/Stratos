@@ -11,7 +11,8 @@ use zip::ZipArchive;
 use crate::catalog::{Game, valid_id, valid_relative};
 use crate::config::{Installed, Paths};
 use crate::desktop;
-use crate::net::{self, Phase, Progress};
+use crate::fetch;
+use crate::net::{Phase, Progress};
 use crate::ui::size;
 
 /// Dropped into every folder Stratos creates. Nothing without it is ever deleted.
@@ -25,7 +26,7 @@ pub fn install(game: &Game, library: &Path, paths: &Paths, progress: &Progress) 
 
     let archive = paths.downloads().join(archive_name(game));
     check_space(game, library, &archive)?;
-    net::download(&game.parts, &archive, progress)?;
+    fetch::download(&game.parts, &archive, progress)?;
 
     let staging = library.join(format!(".new-{}", game.id));
     remove_ours(&staging)?;
@@ -270,7 +271,7 @@ mod tests {
     }
 
     fn game(version: &str, zip: Vec<u8>) -> Game {
-        let part = Part { url: String::new(), size: zip.len() as u64, sha256: net::hex(&Sha256::digest(&zip)) };
+        let part = Part { url: String::new(), size: zip.len() as u64, sha256: crate::net::hex(&Sha256::digest(&zip)) };
         let server = testserver::serve(HashMap::from([("/g.zip".to_owned(), zip)]), None);
         Game {
             id: "demo".into(),

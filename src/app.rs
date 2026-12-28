@@ -977,6 +977,8 @@ impl App {
         clear(self.paths.cache(), ".img", &covers);
         if !busy {
             clear(self.paths.downloads(), ".zip", &archives);
+            let notes: Vec<String> = archives.iter().map(|a| format!("{a}.have")).collect();
+            clear(self.paths.downloads(), ".have", &notes);
         }
     }
 
@@ -1452,7 +1454,7 @@ fn fetch_song(song: &catalog::Song, folder: &std::path::Path) -> Option<PathBuf>
         return Some(path);
     }
     let part = folder.join(format!("{}.part", song.cache_name()));
-    net::download(std::slice::from_ref(&song.file), &part, &Progress::default()).ok()?;
+    crate::fetch::download(std::slice::from_ref(&song.file), &part, &Progress::default()).ok()?;
     std::fs::rename(&part, &path).ok()?;
     Some(path)
 }
