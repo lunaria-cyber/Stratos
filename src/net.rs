@@ -89,7 +89,18 @@ pub fn friendly(error: ureq::Error) -> anyhow::Error {
     match error {
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => anyhow!("no connection"),
         ureq::Error::Timeout(_) => anyhow!("the connection timed out"),
-        other => anyhow!("{other}"),
+        other => {
+            let text = other.to_string();
+            if text.contains("certificate") {
+                anyhow!(
+                    "the secure connection was refused. Check that this PC's date and time are right, and that no antivirus or proxy is reading secure connections"
+                )
+            } else if matches!(other, ureq::Error::Io(_)) {
+                anyhow!("no connection ({})", text.trim_start_matches("io: "))
+            } else {
+                anyhow!("{text}")
+            }
+        }
     }
 }
 
