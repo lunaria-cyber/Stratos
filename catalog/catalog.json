@@ -1,4 +1,210 @@
 {
   "schema": 1,
-  "games": []
+  "updated": 1798424738,
+  "games": [
+    {
+      "id": "scp-blackglass",
+      "name": "SCP: BLACKGLASS",
+      "version": "1.0.0a",
+      "tagline": "SCP Foundation",
+      "description": "SCP: BLACKGLASS is a first-person survival horror game set in the SCP Foundation universe.\n\nYou are D-7294, a test subject in Area-14, a Foundation site that was never supposed to fail. Tonight it did. The cells are opening, the staff are gone, and what happened here was no accident.\n\nFind keycards. Read what they left behind. and Stay quiet.\n\nWHAT'S INSIDE\n\n    A facility that is laid out differently every new game, from Light Containment to the gates\n\n    SCP-173, SCP-049, SCP-096, SCP-939, SCP-3199, SCP-076 and many more, each with its own rules for staying alive\n\n    Friendlier faces too, like SCP-999 and SCP-131\n\n    SCP-914 and other strange items to use, if you dare\n\n    Documents, tapes and logs that piece together what happened\n\n    Six difficulty levels, from Safe to Thaumiel\n\n    SCP-354: a wave survival mode at the edge of the red pool, with four classes, a market and bosses\n\n    Operation: FINAL PROTOCOL: go back into the ruins of Area-14 with no power and only a torch (in development)\n\nCONTENT WARNING\nBlood and gore, body horror, violence, jump scares and flashing lights.\n\nABOUT\nSCP: BLACKGLASS is a fan-made game, still in development. It is based on the SCP Foundation and inspired by SCP – Containment Breach. Content relating to the SCP Foundation is licensed under CC BY-SA 3.0 and comes from scp-wiki.wikidot.com and its authors. This game is released under the same license.",
+      "engine": "Godot",
+      "released": "2026-12-28",
+      "cover": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/cover-f3613d39a89a.jpg",
+      "songs": [
+        {
+          "title": "For the Greater Good - Complex 79 OST",
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/song-b5e0e5f8e0ae.mp3",
+          "size": 11226520,
+          "sha256": "b5e0e5f8e0ae6c036d735f6710b8e2f5cb34b4d5fdc31ad5a1931d8b9ed2bcb7"
+        },
+        {
+          "title": "Anomalous Curiosity - SCP Foundation Research Team OST",
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/song-2541bceb74d3.mp3",
+          "size": 1988829,
+          "sha256": "2541bceb74d39f47db1f10163f85321058b188e091e4ff1a95e775d9a716f495"
+        },
+        {
+          "title": "Anomalous Universe - The SCP Foundation Main Theme",
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/song-f361bffcf927.mp3",
+          "size": 2702205,
+          "sha256": "f361bffcf927d136fe620af0a32e395ecf348451b0658f56a39fc2edda4fc3c1"
+        }
+      ],
+      "exe": "scp-blackglass.exe",
+      "installed_size": 5587036780,
+      "parts": [
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.001",
+          "size": 100000000,
+          "sha256": "1e9225b194a55688115a241e5af7ccf1011e13542c6536ad8bef0f4ce0550665"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.002",
+          "size": 100000000,
+          "sha256": "ab373a56f5b929e0e5b1957b941c98c1a2ee3f76cee71469889a41b42a26b913"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.003",
+          "size": 100000000,
+          "sha256": "622404d0aa50965e77d5b61c2f6686acc464c0ff9e52a80e4c21022897e2c945"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.004",
+          "size": 100000000,
+          "sha256": "5b9ec8473b26c2dc117540c974316ffa1b3dc2c23064bf1b94c5aa7554897744"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.005",
+          "size": 100000000,
+          "sha256": "250b42387f7ede153357a71f015e46d5f65907ba60ff4a5677541f8a6a5acda9"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.006",
+          "size": 100000000,
+          "sha256": "cffe96a5c098173a00be6a8e1c55f5ac3bae21062e21495f78545fdf57249fe8"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.007",
+          "size": 100000000,
+          "sha256": "d2472156f28d95d683159cbf29062d3905ca4288cba93d65019c34d7eda4cbb6"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.008",
+          "size": 100000000,
+          "sha256": "0efba44eabcfbc4ccd743682a1bd20ef79a73de81fee383ff75fcfebafea17cc"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.009",
+          "size": 100000000,
+          "sha256": "2e0c0a4b062c283d4bba94e5e9d51d67e037b241617d923a9e861a611055fbd8"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.010",
+          "size": 100000000,
+          "sha256": "361fab22b395adf445afdad053111209bd4e09670f91f6bd58c90e05fdbc20e8"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.011",
+          "size": 100000000,
+          "sha256": "7bbdb5fef2269169daa962250db3627716d94731370f0493852a93d49aed5959"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.012",
+          "size": 100000000,
+          "sha256": "faf31f29586e6d7acfa006902c41e9e8bbb6dca8a04f0d241fdc379ea93e4a8b"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.013",
+          "size": 100000000,
+          "sha256": "92b539b4db8d5202d206d01047bb276c871001859fe6231fc4918e6998044e08"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.014",
+          "size": 100000000,
+          "sha256": "ec645e665abc5a279f1c37bac01e3581218b89a185efe7a8e5afad94f88c9db4"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.015",
+          "size": 100000000,
+          "sha256": "7cb3776687404bd9ebd1030daaeabb38f9bc4ee9a8634632ba67a95e8ad8132e"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.016",
+          "size": 100000000,
+          "sha256": "605391a46c365e6e25c40988d5e1e20aaae2e4a465989cc9385ca85a01c1a537"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.017",
+          "size": 100000000,
+          "sha256": "4e71821014ca9d0537133c29284c29b6ab877987f34174829d25126455eabfb0"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.018",
+          "size": 100000000,
+          "sha256": "014f6818f58be2511304e2253f6ded9354bbe435e038aef263a08b9588db469e"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.019",
+          "size": 100000000,
+          "sha256": "46b60e38bc40f53ed26aba78bd0eb6ee405aba437417469b8a95fdec146cc893"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.020",
+          "size": 100000000,
+          "sha256": "063fbc7bc29bb9f7d2d8500e47d1d87743a2f24df1cf2d41f91f104eb8b02549"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.021",
+          "size": 100000000,
+          "sha256": "95c1d4682ff43056e47795149ac00d70210c444cb8dc3438ccf3d345b545027d"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.022",
+          "size": 100000000,
+          "sha256": "a4707ec166bffd518e48c9f80ed4920d5e209e6bba3919d636b19673d116f01c"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.023",
+          "size": 100000000,
+          "sha256": "a96aff915e6b939aa8ab0a3d216d2706cf4c42730c65391133ce5ab8c433248d"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.024",
+          "size": 100000000,
+          "sha256": "26f074d3d6723524e150fb31f5598dcd9059b0ed7fe029a86bd53810c62cc727"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.025",
+          "size": 100000000,
+          "sha256": "d10e852087de0def575d92a57135c9533593987db80c125c2cd030f50613b9bb"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.026",
+          "size": 100000000,
+          "sha256": "1a39fc99cc9f192a14ef804c0563ebfcc5a817f83da36333cc18d0d713fede1f"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.027",
+          "size": 100000000,
+          "sha256": "bc44e5618c671c9ca2633144c934ff1b10a438327fe19d9e8ff247fb1af61bab"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.028",
+          "size": 100000000,
+          "sha256": "fa3f49f61947aa36f07a02ff8070e78b8b694af56fdfdc79e8c1ce28142ac484"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.029",
+          "size": 100000000,
+          "sha256": "c41519e8a74b3b1a9a8124a8e3f5330e8a81788f16d6f88717dfba289f08abac"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.030",
+          "size": 100000000,
+          "sha256": "2b57360e98f40aeac15d10485d41c56f84a2988f8321d5d7383b7c83460f1552"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.031",
+          "size": 100000000,
+          "sha256": "e5507023aeb44ddb6b6ea196dd88b3ebc31de3cab4469b6f6bc2750b3b8f4b34"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.032",
+          "size": 100000000,
+          "sha256": "c9ff41e2ac8c0900b82b1a461a032a6d127aebb44c1c1485a80df27268514c3f"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.033",
+          "size": 100000000,
+          "sha256": "911a9569d2b46bdda4dccfe99352f5292f31566a4947b9cc56ed0ad3aec6afc9"
+        },
+        {
+          "url": "https://github.com/lunaria-cyber/Stratos/releases/download/scp-blackglass-v1.0.0a/scp-blackglass-1.0.0a.zip.034",
+          "size": 29954457,
+          "sha256": "733093b755dfadc3b7dd5684f40dfa350a0e7a2a2bc5e7c12817c0e5796790d0"
+        }
+      ]
+    }
+  ]
 }
